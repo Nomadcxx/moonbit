@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Nomadcxx/moonbit/internal/config"
+	"github.com/Nomadcxx/moonbit/internal/paths"
 	"github.com/Nomadcxx/moonbit/internal/session"
 	"github.com/Nomadcxx/moonbit/internal/utils"
 	tea "github.com/charmbracelet/bubbletea"
@@ -255,7 +256,7 @@ func TestHandleCleanCompletePreservesCacheAfterPartialFailure(t *testing.T) {
 	assert.Equal(t, "/tmp/retry-me", loaded.ScanResults.Files[0].Path)
 }
 
-func TestHandleCleanCompleteClearsCacheWhenOnlyStaleFilesWereSkipped(t *testing.T) {
+func TestHandleCleanCompleteShowsStaleFileWarning(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	sessionMgr, err := session.NewManager()
 	require.NoError(t, err)
@@ -273,7 +274,7 @@ func TestHandleCleanCompleteClearsCacheWhenOnlyStaleFilesWereSkipped(t *testing.
 	assert.Nil(t, cmd)
 	result := updated.(Model)
 	assert.Equal(t, 0, result.cleanActionFailures)
-	assert.False(t, sessionMgr.Exists(), "stale entries cannot be retried from the old cache")
+	assert.True(t, sessionMgr.Exists(), "a late UI message cannot clear the current scan")
 	assert.Contains(t, result.renderComplete(), "Some cached files no longer verify")
 	assert.Contains(t, result.renderComplete(), "Scan again to refresh")
 	assert.NotContains(t, result.renderComplete(), "retained for retry")
@@ -300,7 +301,14 @@ func TestRunCleanCmdClearsCacheWhenAllFilesAreStale(t *testing.T) {
 	require.NoError(t, sessionMgr.Save(cache))
 	require.NoError(t, os.Remove(path))
 
-	msg := runCleanCmd(cfg, cache)().(cleanCompleteMsg)
+	cfg.Scan.MaxDepth = 3
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	configPath, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, configPath))
+	cfg, err = config.Load("")
+	require.NoError(t, err)
+	msg := runCleanCmd(cfg, cache, "deep")().(cleanCompleteMsg)
 	require.Truef(t, msg.Success, "clean command failed: %s", msg.Error)
 	assert.Zero(t, msg.FailedActions)
 	assert.Equal(t, "1 cached file skipped (no longer verify against config)", msg.Warning)
@@ -328,7 +336,21 @@ func TestRunCleanCmdReportsTruncationSeparately(t *testing.T) {
 		ScannedAt:  time.Now(),
 	}
 
-	msg := runCleanCmd(cfg, cache)().(cleanCompleteMsg)
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	cache.ScanResults.Files[0].FileID = paths.FileID(before)
+	cache.ScanResults.Files[0].ModTime = before.ModTime().Format(time.RFC3339Nano)
+	manager, err := session.NewManager()
+	require.NoError(t, err)
+	require.NoError(t, manager.Save(cache))
+	cfg.Scan.MaxDepth = 3
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	configPath, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, configPath))
+	cfg, err = config.Load("")
+	require.NoError(t, err)
+	msg := runCleanCmd(cfg, cache, "deep")().(cleanCompleteMsg)
 
 	require.Truef(t, msg.Success, "clean command failed: %s", msg.Error)
 	assert.Zero(t, msg.FilesDeleted)
@@ -422,7 +444,7 @@ func TestScanCompleteReportsPartialCategoryFailures(t *testing.T) {
 	assert.Contains(t, result.renderSelect(), "Partial scan; some categories could not be scanned: Broken Cache: read failed")
 }
 
-func TestHandleCleanCompleteClearsSessionCache(t *testing.T) {
+func TestLateCompletionPreservesNewSessionCache(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	sessionMgr, err := session.NewManager()
@@ -441,7 +463,7 @@ func TestHandleCleanCompleteClearsSessionCache(t *testing.T) {
 
 	assert.Nil(t, cmd)
 	assert.Equal(t, ModeComplete, updated.(Model).mode)
-	assert.False(t, sessionMgr.Exists())
+	assert.True(t, sessionMgr.Exists())
 }
 
 func TestParseScanResultsWithCategories(t *testing.T) {
@@ -863,4 +885,49 @@ func TestFilePreviewOverlayKeepsScreenAroundPopup(t *testing.T) {
 	for _, line := range over {
 		assert.LessOrEqual(t, ansi.StringWidth(line), m.width)
 	}
+}
+
+func TestUICleanupRequiresSameConfigAndScan(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MOONBIT_HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	cf, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cf), 0700))
+	require.NoError(t, os.WriteFile(cf, []byte("[invalid"), 0600))
+	bad := NewModel()
+	require.Error(t, bad.configError)
+	require.Nil(t, bad.cfg)
+	require.Contains(t, bad.View(), "Cannot load configuration")
+	path := filepath.Join(home, "keep")
+	require.NoError(t, os.WriteFile(path, []byte("safe"), 0600))
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{{Name: "Example", Paths: []string{path}, Selected: true},
+		{Name: "Medium", Paths: []string{path}, Risk: config.Medium, Selected: true},
+		{Name: config.SessionHistory, Paths: []string{path}, Selected: true}}
+	require.NoError(t, config.Save(cfg, cf))
+	model := NewModel()
+	require.NoError(t, model.configError)
+	msg := runScanCmd(model.cfg, "quick")().(scanCompleteMsg)
+	require.True(t, msg.Success, msg.Error)
+	require.Equal(t, 1, msg.TotalFiles)
+	manager, err := session.NewManager()
+	require.NoError(t, err)
+	later := *msg.Cache
+	later.ScannedAt = later.ScannedAt.Add(time.Second)
+	require.NoError(t, manager.Save(&later))
+	updated, _ := model.handleScanComplete(msg)
+	require.Same(t, msg.Cache, updated.(Model).scanResults)
+	result := runCleanCmd(model.cfg, msg.Cache, "quick")().(cleanCompleteMsg)
+	require.Contains(t, result.Error, "replaced")
+	require.NoError(t, manager.Save(msg.Cache))
+	cfg.Categories[0].Action = config.ActionTruncate
+	require.NoError(t, config.Save(cfg, cf))
+	result = runCleanCmd(model.cfg, msg.Cache, "quick")().(cleanCompleteMsg)
+	require.Contains(t, result.Error, "Configuration changed")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "safe", string(data))
+	require.True(t, manager.Exists())
 }

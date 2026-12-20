@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -128,6 +129,7 @@ type Model struct {
 	viewportReady    bool
 
 	// Settings
+	configError     error
 	cfg             *config.Config
 	dockerOperation string
 	scheduleStatus  *scheduleStatusMsg
@@ -136,18 +138,15 @@ type Model struct {
 // NewModel creates a new MoonBit model
 func NewModel() Model {
 	cfg, err := config.Load("")
-	if err != nil {
-		cfg = config.DefaultConfig()
-	}
-
 	return Model{
-		width:     80,
-		height:    24,
-		mode:      ModeWelcome,
-		menuIndex: 0,
+		configError: err,
+		width:       80,
+		height:      24,
+		mode:        ModeWelcome,
+		menuIndex:   0,
 		menuOptions: []string{
 			"Quick Scan (Safe caches only)",
-			"Deep Scan (All categories)",
+			"Deep Scan (Excludes saved conversations)",
 			"Review Results",
 			"Docker Cleanup",
 			"Schedule Scan & Clean",
@@ -174,6 +173,12 @@ func (m Model) Init() tea.Cmd {
 
 // Update handles messages - implements tea.Model interface
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.configError != nil {
+		if _, ok := msg.(tea.KeyMsg); ok {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
 	var cmd tea.Cmd
 	var cmds []tea.Cmd
 
@@ -464,7 +469,7 @@ func (m Model) startScan() (tea.Model, tea.Cmd) {
 	m.scanStarted = time.Now()
 	m.scanProgress = 0
 	if m.scanMode == "deep" {
-		m.currentPhase = "Starting deep scan (all categories)..."
+		m.currentPhase = "Starting deep scan..."
 	} else {
 		m.currentPhase = "Starting quick scan (safe caches)..."
 	}
@@ -488,17 +493,7 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 			return scanCompleteMsg{Success: false, Error: "Moonbit is busy: " + err.Error() + ". Try again in a moment."}
 		}
 		defer release()
-		// Count total categories to scan for progress calculation
-		totalCategories := 0
-		for _, category := range cfg.Categories {
-			if scanMode == "quick" && !category.Selected {
-				continue
-			}
-			if uiCategoryPathExists(category) {
-				totalCategories++
-			}
-		}
-
+		categories := config.CleanupCategories(cfg, scanMode, false)
 		ctx := context.Background()
 		s := scanner.NewScanner(cfg)
 
@@ -510,12 +505,7 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 		categoriesScanned := 0
 
 		// Scan categories based on mode
-		for _, category := range cfg.Categories {
-			// In quick mode, only scan Selected:true categories
-			if scanMode == "quick" && !category.Selected {
-				continue
-			}
-
+		for _, category := range categories {
 			if !uiCategoryPathExists(category) {
 				continue
 			}
@@ -584,6 +574,7 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 			Success:    true,
 			Warning:    partialScanWarning(scanFailures),
 			Categories: scannedCategories,
+			Cache:      cache,
 			TotalSize:  totalSize,
 			TotalFiles: totalFiles,
 		}
@@ -595,6 +586,8 @@ func (m Model) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
 	m.scanActive = false
 
 	if !msg.Success {
+		m.scanResults = nil
+		m.categories = nil
 		m.currentPhase = "Scan failed: " + msg.Error
 		m.scanError = msg.Error
 		m.scanWarning = ""
@@ -603,34 +596,34 @@ func (m Model) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
 	}
 	m.scanWarning = msg.Warning
 
-	// Load scan results from cache
-	if cache, err := m.loadSessionCache(); err == nil {
-		m.scanResults = cache
-		m.scanError = "" // Clear any previous errors
-		m.parseScanResults(cache, msg.Categories)
-
-		// Go directly to category selection instead of results view
-		m.mode = ModeSelect
-		m.menuIndex = 0
-	} else {
-		m.currentPhase = "Failed to load scan results"
-		m.scanError = err.Error()
-		m.mode = ModeResults
-	}
-
+	// Display the exact files that produced the counts, even if a later
+	// scan has already replaced the on-disk cache.
+	m.scanResults = msg.Cache
+	m.scanError = ""
+	m.parseScanResults(msg.Cache, msg.Categories)
+	m.mode = ModeSelect
+	m.menuIndex = 0
 	return m, nil
 }
 
 // showResults displays scan results
 func (m Model) showResults() (tea.Model, tea.Cmd) {
-	// Try to load existing scan results
-	if cache, err := m.loadSessionCache(); err == nil {
+	m.scanMode = "deep"
+	m.scanResults = nil
+	m.categories = nil
+	m.scanError = ""
+	cache, err := m.loadSessionCache()
+	if err == nil {
+		cache, _, err = validation.RevalidateCache(cache, config.CleanupCategories(m.cfg, m.scanMode, false), validation.CacheOptions{IgnorePatterns: m.cfg.Scan.IgnorePatterns})
+	}
+	if err != nil {
+		m.scanError = err.Error()
+		m.currentPhase = "Cannot review scan: " + m.scanError
+	} else {
 		m.scanResults = cache
 		m.parseScanResults(cache, nil)
-		m.mode = ModeResults
-	} else {
-		m.currentPhase = "No scan results found. Run a scan first."
 	}
+	m.mode = ModeResults
 	return m, nil
 }
 
@@ -657,7 +650,7 @@ func (m *Model) parseScanResults(cache *config.SessionCache, categories []config
 		sizeByCategory := make(map[string]uint64)
 
 		// Include ALL categories (matching scan behavior)
-		for _, cat := range m.cfg.Categories {
+		for _, cat := range config.CleanupCategories(m.cfg, "deep", false) {
 			categoryMap[cat.Name] = &CategoryInfo{
 				Name:    cat.Name,
 				Files:   0,
@@ -764,7 +757,7 @@ func (m Model) executeClean() (tea.Model, tea.Cmd) {
 	// Build a filtered category with only files from enabled categories
 	filteredCache := m.buildFilteredCache()
 
-	return m, tea.Batch(runCleanCmd(m.cfg, filteredCache), tick())
+	return m, tea.Batch(runCleanCmd(m.cfg, filteredCache, m.scanMode), tick())
 }
 
 // buildFilteredCache creates a cache with only files from enabled categories
@@ -843,7 +836,7 @@ func uiCategoryPathExists(category config.Category) bool {
 }
 
 // runCleanCmd executes cleaning using the cleaner package
-func runCleanCmd(cfg *config.Config, cache *config.SessionCache) tea.Cmd {
+func runCleanCmd(cfg *config.Config, cache *config.SessionCache, mode string) tea.Cmd {
 	return func() tea.Msg {
 		release, err := oplock.TryAcquire()
 		if err != nil {
@@ -857,16 +850,34 @@ func runCleanCmd(cfg *config.Config, cache *config.SessionCache) tea.Cmd {
 			}
 		}
 
+		current, err := config.LoadReadOnly("")
+		if err != nil {
+			return cleanCompleteMsg{Error: err.Error()}
+		}
+		if !reflect.DeepEqual(current, cfg) {
+			return cleanCompleteMsg{Error: "Configuration changed. Restart MoonBit and review a new scan."}
+		}
+		manager, err := session.NewManager()
+		if err != nil {
+			return cleanCompleteMsg{Error: err.Error()}
+		}
+		saved, err := manager.Load()
+		if err != nil || !saved.ScannedAt.Equal(cache.ScannedAt) {
+			return cleanCompleteMsg{Error: "The reviewed scan was replaced or removed. Review a new scan."}
+		}
 		// Same gate as the CLI path: the cache is user-writable and this runs as
 		// root, so re-derive the delete list from config before deleting anything.
 		verified, report, err := validation.RevalidateCache(
-			cache, config.AuthoritativeCategories(cfg), validation.CacheOptions{})
+			cache, config.CleanupCategories(current, mode, false), validation.CacheOptions{IgnorePatterns: current.Scan.IgnorePatterns})
 		if err != nil {
 			return cleanCompleteMsg{Success: false, Error: err.Error()}
 		}
 		skipped := report.TotalDropped()
 		if verified.TotalFiles == 0 {
 			if skipped > 0 {
+				if err := manager.Clear(); err != nil {
+					return cleanCompleteMsg{Error: err.Error()}
+				}
 				return cleanCompleteMsg{
 					Success: true,
 					Warning: formatSkippedCacheWarning(skipped),
@@ -910,6 +921,11 @@ func runCleanCmd(cfg *config.Config, cache *config.SessionCache) tea.Cmd {
 		}
 
 		warning := ""
+		if len(errors) == 0 {
+			if err := manager.Clear(); err != nil {
+				warning = "Failed to clear scan cache: " + err.Error()
+			}
+		}
 		if len(errors) > 0 {
 			actionLabel := "actions"
 			if len(errors) == 1 {
@@ -957,12 +973,6 @@ func (m Model) handleCleanComplete(msg cleanCompleteMsg) (tea.Model, tea.Cmd) {
 		m.cleanFilesDeleted = msg.FilesDeleted
 		m.cleanFilesTruncated = msg.FilesTruncated
 		m.cleanBytesFreed = msg.BytesFreed
-		// Keep the cache only when failed actions can be retried; skipped entries need a fresh scan.
-		if msg.FailedActions == 0 {
-			if sessionMgr, err := session.NewManager(); err == nil {
-				_ = sessionMgr.Clear()
-			}
-		}
 		if msg.Warning != "" {
 			m.currentPhase = fmt.Sprintf("Partial cleanup: deleted %d files and truncated %d files (%s): %s",
 				msg.FilesDeleted, msg.FilesTruncated, utils.HumanizeBytes(msg.BytesFreed), msg.Warning)
@@ -1005,6 +1015,9 @@ func borderedPanel(content string, borderColor lipgloss.Color, width int) string
 
 // View renders the UI (sysc-greet inspired layout)
 func (m Model) View() string {
+	if m.configError != nil {
+		return fmt.Sprintf("Cannot load configuration: %v\nPress any key to exit.", m.configError)
+	}
 	if m.width == 0 || m.height == 0 {
 		return "Loading..."
 	}
@@ -1915,6 +1928,7 @@ type scanProgressMsg struct {
 }
 
 type scanCompleteMsg struct {
+	Cache      *config.SessionCache
 	Success    bool
 	Error      string
 	Warning    string

@@ -88,24 +88,7 @@ func NewCleaner(cfg *config.Config) *Cleaner {
 	if err != nil {
 		homePath = ""
 	}
-	safetyCfg := &SafetyConfig{
-		RequireConfirmation: true,
-		MaxDeletionSize:     512000,
-		SafeMode:            true,
-		ShredPasses:         1,
-		ProtectedPaths: []string{
-			"/bin",
-			"/usr/bin",
-			"/usr/sbin",
-			"/sbin",
-			"/etc",
-			"/boot",
-			"/home",
-			"/root",
-			"/sys",
-			"/proc",
-		},
-	}
+	safetyCfg := GetDefaultSafetyConfig()
 
 	auditLog, err := audit.NewLogger()
 	if err != nil {
@@ -303,6 +286,9 @@ func (c *Cleaner) truncateFileExpected(path string, expected *config.FileInfo) (
 	if freed == 0 {
 		return 0, nil
 	}
+	if err := checkSingleLink(info); err != nil {
+		return 0, err
+	}
 	if err := file.Truncate(0); err != nil {
 		return 0, fmt.Errorf("failed to truncate: %w", err)
 	}
@@ -360,6 +346,16 @@ func (c *Cleaner) deleteFileExpected(path string, shredEnabled bool, expected *c
 		if err := c.shredOpenFile(file, info.Size()); err != nil {
 			return 0, fmt.Errorf("failed to shred file: %w", err)
 		}
+		// Shredding changes mtime. Bind the unlink to the same open inode
+		// and its post-write timestamp, without accepting a size change.
+		after, err := file.Stat()
+		if err != nil {
+			return 0, err
+		}
+		if after.Size() != info.Size() {
+			return 0, fmt.Errorf("file size changed during shred")
+		}
+		expected = &config.FileInfo{FileID: paths.FileID(info), Size: freed, ModTime: after.ModTime().Format(time.RFC3339Nano)}
 	}
 
 	err = paths.RemoveIf(path, func(info os.FileInfo) error {
@@ -405,6 +401,14 @@ func (c *Cleaner) shredFile(path string, size int64) error {
 	return c.shredOpenFile(file, size)
 }
 
+func checkSingleLink(info os.FileInfo) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Nlink != 1 {
+		return fmt.Errorf("refusing in-place write to %s without a unique link", info.Name())
+	}
+	return nil
+}
+
 func (c *Cleaner) shredOpenFile(file *os.File, size int64) error {
 	st, err := file.Stat()
 	if err != nil {
@@ -412,6 +416,9 @@ func (c *Cleaner) shredOpenFile(file *os.File, size int64) error {
 	}
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("refusing to shred %s: not a regular file (mode %s)", file.Name(), st.Mode())
+	}
+	if err := checkSingleLink(st); err != nil {
+		return err
 	}
 	if st.Size() < size {
 		size = st.Size()
@@ -1056,6 +1063,8 @@ func GetDefaultSafetyConfig() *SafetyConfig {
 			"/root",
 			"/sys",
 			"/proc",
+			"/var/log/journal",
+			"/run/log/journal",
 			// Note: /var/lib removed to allow Docker cleanup
 			// Categories should be specific about what they clean
 		},

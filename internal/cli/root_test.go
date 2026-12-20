@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Nomadcxx/moonbit/internal/config"
 	"github.com/Nomadcxx/moonbit/internal/duplicates"
+	"github.com/Nomadcxx/moonbit/internal/paths"
 	"github.com/Nomadcxx/moonbit/internal/scanner"
 	"github.com/Nomadcxx/moonbit/internal/session"
 	"github.com/Nomadcxx/moonbit/internal/utils"
@@ -66,6 +68,8 @@ func TestApplyCleanFlags(t *testing.T) {
 	assert.True(t, dryRun, "clean should remain dry-run when --force is absent")
 
 	cleanCmd.Flags().Set("force", "true")
+	assert.Error(t, applyCleanFlags(cleanCmd))
+	cleanCmd.Flags().Lookup("dry-run").Changed = false
 	assert.NoError(t, applyCleanFlags(cleanCmd))
 	assert.False(t, dryRun, "--force should switch clean into live deletion mode")
 
@@ -131,63 +135,35 @@ func TestCleanSessionPreservesCacheOnPartialFailure(t *testing.T) {
 	assert.True(t, sessionMgr.Exists(), "failed clean should keep cache for retry")
 }
 
-func TestFilterCacheByModeUsesFileCategoryProvenance(t *testing.T) {
-	cache := &config.SessionCache{
-		ScanResults: &config.Category{
-			Name: "All",
-			Files: []config.FileInfo{
-				{
-					Path:             "/tmp/app/cache/safe.bin",
-					Size:             10,
-					CategoryName:     "Safe App Cache",
-					CategoryRisk:     config.Low,
-					CategorySelected: true,
-				},
-				{
-					Path:             "/tmp/app/cache/deep.bin",
-					Size:             20,
-					CategoryName:     "Deep App Cache",
-					CategoryRisk:     config.Medium,
-					CategorySelected: false,
-				},
-			},
-			Size:      30,
-			FileCount: 2,
-		},
-		TotalSize:  30,
-		TotalFiles: 2,
-		ScannedAt:  time.Now(),
-	}
-	cfg := &config.Config{
-		Categories: []config.Category{
-			{Name: "Broad Low Risk Path", Paths: []string{"/tmp/app"}, Risk: config.Low, Selected: true},
-		},
-	}
-
-	filtered := filterCacheByMode(cache, cfg, "quick")
-
-	require.NotNil(t, filtered.ScanResults)
-	require.Len(t, filtered.ScanResults.Files, 1)
-	assert.Equal(t, "/tmp/app/cache/safe.bin", filtered.ScanResults.Files[0].Path)
-	assert.Equal(t, uint64(10), filtered.TotalSize)
-	assert.Equal(t, 1, filtered.TotalFiles)
+func scannedEntry(t *testing.T, path, name string) config.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	return config.FileInfo{Path: path, CategoryName: name, Size: uint64(info.Size()), FileID: paths.FileID(info), ModTime: info.ModTime().Format(time.RFC3339Nano)}
 }
 
-func TestFilterCacheByModeMatchesGlobRootsWithoutPrefixSiblings(t *testing.T) {
-	base := t.TempDir()
-	root := filepath.Join(base, "app-one", "cache")
-	require.NoError(t, os.MkdirAll(root, 0755))
-	cache := &config.SessionCache{ScanResults: &config.Category{Files: []config.FileInfo{
-		{Path: filepath.Join(root, "nested", "deep.bin")},
-		{Path: root + "-old/safe.bin"},
-	}}}
-	cfg := &config.Config{Categories: []config.Category{{
-		Name: "Deep Glob Cache", Paths: []string{filepath.Join(base, "app-*", "cache")}, Risk: config.High, Selected: false,
-	}}}
-
-	filtered := filterCacheByMode(cache, cfg, "quick")
-	require.Len(t, filtered.ScanResults.Files, 1)
-	assert.Equal(t, root+"-old/safe.bin", filtered.ScanResults.Files[0].Path)
+func TestQuickPolicyBeforeDeduplication(t *testing.T) {
+	root := isolate(t)
+	path := filepath.Join(root, "cache.bin")
+	require.NoError(t, os.WriteFile(path, []byte("test"), 0600))
+	cfg := &config.Config{Categories: []config.Category{
+		{Name: "Deep", Paths: []string{root}, Risk: config.High, Selected: true},
+		{Name: "Safe", Paths: []string{root}, Selected: true},
+	}}
+	original := scanMode
+	defer func() { scanMode = original }()
+	scanMode = "quick"
+	cats, err := prepareScanCategories(scanMode, cfg)
+	require.NoError(t, err)
+	require.Len(t, cats, 1)
+	require.Equal(t, "Safe", cats[0].Name)
+	cache := &config.SessionCache{ScanResults: &config.Category{Files: []config.FileInfo{scannedEntry(t, path, "Deep"), scannedEntry(t, path, "Safe")}}, ScannedAt: time.Now()}
+	out, err := revalidateSessionCache(cache, cfg)
+	require.NoError(t, err)
+	require.Len(t, out.ScanResults.Files, 1)
+	require.Equal(t, "Safe", out.ScanResults.Files[0].CategoryName)
+	require.Equal(t, config.Low, out.ScanResults.Risk)
+	require.Equal(t, uint64(4), out.TotalSize)
 }
 
 func TestCategoryPathExistsMatchesGlobPaths(t *testing.T) {
@@ -319,7 +295,7 @@ func TestOrphanPackagePreviewMatchesRemovalCommand(t *testing.T) {
 		command string
 	}{
 		{"pacman", "sudo pacman -Rns orphan-a orphan-b"},
-		{"apt", "sudo apt autoremove -y"},
+		{"apt-get", "sudo apt-get autoremove -y"},
 		{"dnf", "sudo dnf autoremove -y"},
 	}
 
@@ -328,12 +304,9 @@ func TestOrphanPackagePreviewMatchesRemovalCommand(t *testing.T) {
 			binDir := t.TempDir()
 			t.Setenv("PATH", binDir)
 			t.Setenv("MOONBIT_HOME", t.TempDir())
-			writeExecutable(t, filepath.Join(binDir, tt.manager), "#!/bin/sh\nprintf 'orphan-a\\norphan-b\\n'\n")
-			if tt.manager == "apt" {
-				writeExecutable(t, filepath.Join(binDir, "apt-mark"), "#!/bin/sh\nprintf 'orphan-a\\norphan-b\\n'\n")
-			}
-
-			output := captureStdout(t, func() { removeOrphanedPackages(true) })
+			writeExecutable(t, filepath.Join(binDir, tt.manager), "#!/bin/sh\nif [ \"$1\" = -Qtdq ]; then printf 'orphan-a\\norphan-b\\n'; else echo \"$@\"; fi\n")
+			output := captureStdout(t, func() { require.NoError(t, removeOrphanedPackages(true)) })
+			assert.Contains(t, output, map[string]string{"pacman": "-Rns --print orphan-a orphan-b", "apt-get": "--simulate autoremove", "dnf": "autoremove --assumeno"}[tt.manager])
 			assert.Contains(t, output, tt.command)
 		})
 	}
@@ -365,16 +338,37 @@ func TestPacmanEmptyOrphanQueryIsNotReportedAsFailure(t *testing.T) {
 	assert.Contains(t, output, "No orphaned packages found")
 }
 
-func TestKernelPreviewMatchesExecutedCommand(t *testing.T) {
-	binDir := t.TempDir()
-	t.Setenv("PATH", binDir)
-	t.Setenv("MOONBIT_HOME", t.TempDir())
-	writeExecutable(t, filepath.Join(binDir, "apt"), "#!/bin/sh\nexit 0\n")
-	writeExecutable(t, filepath.Join(binDir, "uname"), "#!/bin/sh\nprintf '6.1.0-test\\n'\n")
-	writeExecutable(t, filepath.Join(binDir, "dpkg"), "#!/bin/sh\nprintf 'ii linux-image-6.0-old installed\\n'\n")
-
-	output := captureStdout(t, func() { removeOldKernels(true) })
-	assert.Contains(t, output, "sudo apt autoremove -y")
+func TestKernelRemovalKeepsRunningPreviousAndNewer(t *testing.T) {
+	bin, boot := t.TempDir(), t.TempDir()
+	sortBin, err := exec.LookPath("sort")
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(sortBin, filepath.Join(bin, "sort")))
+	t.Setenv("PATH", bin)
+	writeExecutable(t, filepath.Join(bin, "uname"), "#!/bin/sh\necho 6.1.0-11-amd64\n")
+	writeExecutable(t, filepath.Join(bin, "dpkg"), "#!/bin/sh\necho \"dpkg called $@\"\n")
+	query := filepath.Join(bin, "dpkg-query")
+	writeExecutable(t, query, "#!/bin/sh\necho installed linux-image-6.1.0-11-amd64\n")
+	only := captureStdout(t, func() { require.NoError(t, removeOldKernels(false, boot)) })
+	assert.NotContains(t, only, "dpkg called")
+	writeExecutable(t, query, `#!/bin/sh
+for release in 11 9 10 12; do echo "installed linux-image-6.1.0-$release-amd64"; done
+echo installed linux-image-6.1.0-1-cloud-amd64
+echo installed linux-image-amd64
+echo installed unrelated
+echo config-files linux-image-6.1.0-5-amd64
+`)
+	require.Error(t, removeOldKernels(false, boot), "missing fallback")
+	for _, prefix := range []string{"vmlinuz-", "initrd.img-"} {
+		require.NoError(t, os.WriteFile(filepath.Join(boot, prefix+"6.1.0-10-amd64"), []byte("image"), 0600))
+	}
+	for _, dry := range []bool{true, false} {
+		output := captureStdout(t, func() { require.NoError(t, removeOldKernels(dry, boot)) })
+		args := "--remove linux-image-6.1.0-9-amd64"
+		if dry {
+			args = "--no-act " + args
+		}
+		require.Contains(t, output, "dpkg called "+args+"\n")
+	}
 }
 
 func TestCleanPreviewSeparatesDeletesFromTruncations(t *testing.T) {
@@ -408,8 +402,8 @@ func TestCleanPreviewSeparatesDeletesFromTruncations(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sessionMgr.Save(&config.SessionCache{
 		ScanResults: &config.Category{Files: []config.FileInfo{
-			{Path: deletePath, Size: 5, CategoryName: "Test Package Cache"},
-			{Path: truncatePath, Size: 3, CategoryName: "Test Active Logs", CategoryAction: config.ActionTruncate},
+			scannedEntry(t, deletePath, "Test Package Cache"),
+			scannedEntry(t, truncatePath, "Test Active Logs"),
 		}},
 		TotalFiles: 2,
 		TotalSize:  8,
@@ -715,7 +709,7 @@ func TestCleanSessionRefusesAReplacedScan(t *testing.T) {
 	sessionMgr, err := session.NewManager()
 	require.NoError(t, err)
 	require.NoError(t, sessionMgr.Save(&config.SessionCache{
-		ScanResults: &config.Category{Files: []config.FileInfo{{Path: path, Size: 5, CategoryName: "Test Package Cache"}}},
+		ScanResults: &config.Category{Files: []config.FileInfo{scannedEntry(t, path, "Test Package Cache")}},
 		TotalFiles:  1,
 		TotalSize:   5,
 		ScannedAt:   reviewed,
@@ -756,7 +750,7 @@ func TestCleanSessionSurvivesASelectedCategoryThatVerifiesToNothing(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, sessionMgr.Save(&config.SessionCache{
 		ScanResults: &config.Category{Files: []config.FileInfo{
-			{Path: path, Size: 5, CategoryName: "Test Package Cache"},
+			scannedEntry(t, path, "Test Package Cache"),
 			{Path: filepath.Join(dir, "gone"), Size: 1, CategoryName: "Ghost Cache"},
 		}},
 		TotalFiles: 2, TotalSize: 6, ScannedAt: time.Now(),
@@ -782,4 +776,109 @@ func TestScanCategoriesListThumbnailsOnce(t *testing.T) {
 		}
 	}
 	assert.Len(t, thumbs, 1, "thumbnail categories: %v", thumbs)
+}
+
+func TestHistoryRequiresExplicitSelectionAtScanAndClean(t *testing.T) {
+	home := isolate(t)
+	orig := includeCategories
+	defer func() { includeCategories = orig }()
+	includeCategories = nil
+	path := filepath.Join(home, ".codex", "sessions", "old.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, []byte("history"), 0600))
+	old := time.Now().Add(-31 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(path, old, old))
+	cfg, err := config.Load("")
+	require.NoError(t, err)
+	for _, mode := range []string{"", "deep", "quick"} {
+		cats, err := prepareScanCategories(mode, cfg)
+		require.NoError(t, err)
+		for _, c := range cats {
+			require.NotEqual(t, config.SessionHistory, c.Name)
+		}
+	}
+	includeCategories = []string{config.SessionHistory}
+	preview, _, err := scanAndSave("deep")
+	require.NoError(t, err)
+	require.Equal(t, 1, preview.TotalFiles)
+	includeCategories = nil
+	require.NoError(t, CleanSession(false))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "history", string(data))
+	includeCategories = []string{config.SessionHistory}
+	require.NoError(t, CleanSession(false))
+	require.NoFileExists(t, path)
+}
+
+func TestReviewedScanCannotExpandAfterPrompt(t *testing.T) {
+	home := isolate(t)
+	dir := filepath.Join(home, "target")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
+	require.NoError(t, os.WriteFile(one, []byte("one"), 0600))
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{{Name: "Example", Paths: []string{dir}}, {Name: "Skip", Paths: []string{dir}}}
+	configFile, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, configFile))
+	orig := excludeCategories
+	defer func() { excludeCategories = orig }()
+	excludeCategories = []string{"Skip"}
+	reviewed, rules, err := scanAndSave("")
+	require.NoError(t, err)
+	require.Equal(t, 1, reviewed.TotalFiles)
+	preview := captureStdout(t, func() { require.NoError(t, cleanSession(true, reviewed, rules)) })
+	require.Contains(t, preview, "moonbit clean --force --rescan --exclude-category 'Skip'")
+	require.NoError(t, os.WriteFile(two, []byte("two"), 0600))
+	next, _, err := scanAndSave("")
+	require.NoError(t, err)
+	require.Equal(t, 2, next.TotalFiles)
+	require.ErrorContains(t, cleanSession(false, reviewed, rules), "replaced")
+	require.FileExists(t, one)
+	require.FileExists(t, two)
+	next.ScannedAt = reviewed.ScannedAt
+	mgr, err := session.NewManager()
+	require.NoError(t, err)
+	require.NoError(t, mgr.Save(next))
+	require.NoError(t, cleanSession(false, reviewed, rules))
+	require.NoFileExists(t, one)
+	require.FileExists(t, two)
+}
+
+func TestPanelQuickNeverCleansMedium(t *testing.T) {
+	root := isolate(t)
+	path := filepath.Join(root, "file")
+	require.NoError(t, os.WriteFile(path, []byte("keep"), 0600))
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{{Name: "Medium", Risk: config.Medium, Selected: true, Paths: []string{path}}}
+	file, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, file))
+	mgr, err := session.NewManager()
+	require.NoError(t, err)
+	stamp := time.Now()
+	require.NoError(t, mgr.Save(&config.SessionCache{ScanResults: &config.Category{Files: []config.FileInfo{scannedEntry(t, path, "Medium")}}, TotalFiles: 1, TotalSize: 4, ScannedAt: stamp}))
+	for _, req := range []string{`{"cmd":"clean","force":true}`, `{"cmd":"clean","mode":"typo"}`, `{"cmd":"clean","categories":[]}`} {
+		events := privilegedRoundTrip(t, req)
+		require.NotEmpty(t, events)
+		require.Equal(t, "error", events[len(events)-1]["t"])
+	}
+	events := privilegedRoundTrip(t, `{"cmd":"clean","mode":"quick","force":true,"scanned_at":"`+stamp.Format(time.RFC3339Nano)+`"}`)
+	require.NotEmpty(t, events)
+	require.Equal(t, "clean_done", events[len(events)-1]["t"])
+	require.FileExists(t, path)
+}
+
+func TestRejectAmbiguousFlags(t *testing.T) {
+	for _, args := range [][]string{{"--dry-run=false"}, {"--force", "--dry-run"}, {"--include-category="}, {"--include-category", " "}, {"--exclude-category", "ok,"}} {
+		cmd := &cobra.Command{}
+		cmd.Flags().Bool("dry-run", true, "")
+		cmd.Flags().Bool("force", false, "")
+		cmd.Flags().String("mode", "", "")
+		cmd.Flags().StringSlice("include-category", nil, "")
+		cmd.Flags().StringSlice("exclude-category", nil, "")
+		require.NoError(t, cmd.Flags().Parse(args))
+		require.Error(t, applyCleanFlags(cmd), "%v", args)
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -109,8 +110,8 @@ func TestCleanPreScanDoesNotPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot read clean service: %v", err)
 	}
-	if !strings.Contains(string(data), "ExecStartPre=/usr/local/bin/moonbit scan --mode quick --no-prompt") {
-		t.Fatal("clean service pre-scan must pass --no-prompt")
+	if !strings.Contains(string(data), "ExecStart=/usr/local/bin/moonbit clean --force --mode quick --rescan") {
+		t.Fatal("clean service must scan under the cleanup lock")
 	}
 }
 
@@ -271,6 +272,52 @@ func TestPackagingRewritesDesktopExec(t *testing.T) {
 		}
 		if !strings.Contains(string(b), "moonbit.desktop") {
 			t.Errorf("%s does not install the desktop entry", f)
+		}
+	}
+}
+
+func TestScheduleTransitions(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("STATE", dir)
+	script := `#!/bin/sh
+set -eu
+case "$1" in
+	show)
+		echo LoadState=loaded
+		if test -e "$STATE/$3.enabled"; then echo UnitFileState=enabled; else echo UnitFileState=disabled; fi
+		if test -e "$STATE/$3.active"; then echo ActiveState=active; else echo ActiveState=inactive; fi;;
+	start) test "$2" != "$FAIL" || exit 1; : > "$STATE/$2.active";;
+	stop) /bin/rm -f "$STATE/$2.active";;
+	enable) : > "$STATE/$2.enabled";;
+	disable) /bin/rm -f "$STATE/$2.enabled";;
+	*) exit 2;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	daemon, scan, clean := "moonbit-daemon.service", "moonbit-scan.timer", "moonbit-clean.timer"
+	for _, step := range []struct {
+		mode, fail string
+		enabled    []string
+	}{
+		{"daily", "", []string{scan, clean}}, {"weekly", "", []string{clean}},
+		{"daemon", daemon, []string{clean}}, {"daemon", "", []string{daemon}},
+		{"daily", "", []string{scan, clean}}, {"manual", "", nil}, {"daemon", "", []string{daemon}}, {"manual", "", nil},
+	} {
+		t.Setenv("FAIL", step.fail)
+		err := configureSchedule(&model{scheduleName: step.mode})
+		if (err != nil) != (step.fail != "") {
+			t.Fatalf("%s: %v", step.mode, err)
+		}
+		for _, name := range []string{daemon, scan, clean} {
+			for _, suffix := range []string{".enabled", ".active"} {
+				_, err := os.Stat(filepath.Join(dir, name+suffix))
+				if (err == nil) != slices.Contains(step.enabled, name) {
+					t.Fatalf("%s: unexpected state of %s%s: %v", step.mode, name, suffix, err)
+				}
+			}
 		}
 	}
 }

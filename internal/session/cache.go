@@ -83,10 +83,6 @@ func (m *Manager) Save(cache *config.SessionCache) error {
 	}
 
 	cacheDir := filepath.Dir(m.cachePath)
-	if err := paths.MkdirAll(cacheDir, 0700); err != nil {
-		return fmt.Errorf("failed to create cache directory: %w", err)
-	}
-
 	// Compact: a deep scan's cache is mostly file entries, and indentation
 	// alone added a third to its size.
 	data, err := json.Marshal(cache)
@@ -94,7 +90,7 @@ func (m *Manager) Save(cache *config.SessionCache) error {
 		return fmt.Errorf("failed to marshal cache: %w", err)
 	}
 
-	if err := paths.AtomicWriteFile(m.cachePath, 0600, func(file *os.File) error {
+	if err := paths.AtomicWriteUserFile(m.cachePath, 0700, 0600, func(file *os.File) error {
 		_, err := file.Write(data)
 		return err
 	}); err != nil {
@@ -106,21 +102,14 @@ func (m *Manager) Save(cache *config.SessionCache) error {
 	summaryPath := filepath.Join(cacheDir, summaryName)
 	summary, err := json.Marshal(Summarize(cache))
 	if err == nil {
-		err = paths.AtomicWriteFile(summaryPath, 0600, func(file *os.File) error {
+		err = paths.AtomicWriteUserFile(summaryPath, 0700, 0600, func(file *os.File) error {
 			_, err := file.Write(summary)
 			return err
 		})
 	}
 	if err != nil {
 		_ = paths.Remove(summaryPath)
-	}
-
-	// Root-run (sudo/pkexec) results must stay readable by the invoking user's
-	// panel plugin; chown dir+files back to them.
-	if uid, gid, ok := paths.OwnerID(); ok {
-		_ = os.Chown(cacheDir, uid, gid)
-		_ = os.Chown(m.cachePath, uid, gid)
-		_ = os.Chown(summaryPath, uid, gid)
+		return fmt.Errorf("failed to save scan summary: %w", err)
 	}
 
 	return nil

@@ -369,7 +369,7 @@ func TestRevalidateRejectsSubsecondMtimeChanges(t *testing.T) {
 	}
 }
 
-func TestRevalidateUpgradesLegacyMtimeBeforeBindingFileIdentity(t *testing.T) {
+func TestRevalidateRejectsMissingScanIdentity(t *testing.T) {
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "legacy.tmp")
 	if err := os.WriteFile(path, []byte("legacy cache"), 0644); err != nil {
@@ -394,15 +394,8 @@ func TestRevalidateUpgradesLegacyMtimeBeforeBindingFileIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if validated.TotalFiles != 1 {
-		t.Fatalf("legacy cache entry should validate, got %d files", validated.TotalFiles)
-	}
-	got := validated.ScanResults.Files[0]
-	if got.FileID == "" {
-		t.Fatal("accepted legacy cache entry must be bound to the current file identity")
-	}
-	if want := info.ModTime().Format(time.RFC3339Nano); got.ModTime != want {
-		t.Fatalf("accepted legacy cache mtime = %q, want authoritative nanosecond value %q", got.ModTime, want)
+	if validated.TotalFiles != 0 {
+		t.Fatal("legacy cache must require a rescan")
 	}
 }
 
@@ -552,5 +545,22 @@ func TestReportSummary(t *testing.T) {
 	}
 	if len(r.Examples[DropMissing]) != 2 {
 		t.Errorf("expected 2 recorded examples, got %d", len(r.Examples[DropMissing]))
+	}
+}
+
+func TestCacheRespectsPrunedAncestors(t *testing.T) {
+	root := t.TempDir()
+	cat := config.Category{Name: "Test", Paths: []string{root}, ExcludePatterns: []string{"/secret$"}}
+	var entries []config.FileInfo
+	for _, name := range []string{".git", "secret", "unrelated.git"} {
+		dir := filepath.Join(root, name, "nested")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, scanned(t, filepath.Join(dir, "file"), []byte("data"), cat.Name))
+	}
+	out, report, err := RevalidateCache(cacheOf(entries...), []config.Category{cat}, CacheOptions{IgnorePatterns: []string{".git"}})
+	if err != nil || report.Dropped[DropExcluded] != 2 || out.TotalFiles != 1 || out.ScanResults.Files[0].Path != entries[2].Path {
+		t.Fatalf("%+v %+v %v", out, report, err)
 	}
 }

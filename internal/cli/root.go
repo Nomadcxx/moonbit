@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +19,6 @@ import (
 	"github.com/Nomadcxx/moonbit/internal/config"
 	"github.com/Nomadcxx/moonbit/internal/docker"
 	"github.com/Nomadcxx/moonbit/internal/duplicates"
-	"github.com/Nomadcxx/moonbit/internal/oplock"
 	"github.com/Nomadcxx/moonbit/internal/paths"
 	"github.com/Nomadcxx/moonbit/internal/scanner"
 	"github.com/Nomadcxx/moonbit/internal/session"
@@ -123,15 +125,15 @@ var scanCmd = &cobra.Command{
 			return
 		}
 
-		if err := withOpLock(ScanAndSave); err != nil {
+		var reviewed *config.SessionCache
+		var rules *config.Config
+		if err := withOpLock(func() error {
+			var err error
+			reviewed, rules, err = scanAndSave(scanMode)
+			return err
+		}); err != nil {
 			if jsonOut {
 				jsonTerminal(err)
-			}
-			if errors.Is(err, oplock.ErrBusy) && scanNoPrompt {
-				// A timer firing while the daemon, the TUI or the panel is
-				// busy skips this run, as the daemon's own schedule does.
-				fmt.Println("Scan skipped: another moonbit operation is in progress.")
-				return
 			}
 			fmt.Fprintf(os.Stderr, "Scan failed: %v\n", err)
 			os.Exit(1)
@@ -151,7 +153,7 @@ var scanCmd = &cobra.Command{
 
 		if strings.ToLower(response) == "y" || strings.ToLower(response) == "yes" {
 			fmt.Println()
-			if err := withOpLock(func() error { return CleanSession(false) }); err != nil {
+			if err := withOpLock(func() error { return cleanSession(false, reviewed, rules) }); err != nil {
 				fmt.Fprintf(os.Stderr, "Clean failed: %v\n", err)
 				os.Exit(1)
 			}
@@ -172,7 +174,8 @@ var cleanCmd = &cobra.Command{
 		if jsonOut {
 			initJSON()
 		}
-		if !isRunningAsRoot() && !dryRun {
+		fresh, _ := cmd.Flags().GetBool("rescan")
+		if !isRunningAsRoot() && (!dryRun || fresh) {
 			if jsonOut {
 				jsonTerminal(errors.New("clean --json --force requires root"))
 			}
@@ -180,7 +183,16 @@ var cleanCmd = &cobra.Command{
 			return
 		}
 
-		if err := withOpLock(func() error { return CleanSession(dryRun) }); err != nil {
+		if err := withOpLock(func() error {
+			if fresh {
+				cache, cfg, err := scanAndSave(scanMode)
+				if err != nil {
+					return err
+				}
+				return cleanSession(dryRun, cache, cfg)
+			}
+			return CleanSession(dryRun)
+		}); err != nil {
 			if jsonOut {
 				jsonTerminal(err)
 			}
@@ -199,20 +211,51 @@ func applyCleanFlags(cmd *cobra.Command) error {
 		return err
 	}
 
-	force, err := cmd.Flags().GetBool("force")
-	if err != nil {
-		return fmt.Errorf("failed to read force flag: %w", err)
+	if err := checkApplyFlags(cmd, nil); err != nil {
+		return err
 	}
-	if force {
-		dryRun = false
-		return nil
+	if err := checkCategoryFlags(cmd, nil); err != nil {
+		return err
 	}
+	if fresh, _ := cmd.Flags().GetBool("rescan"); fresh && jsonOut {
+		return fmt.Errorf("--rescan cannot be combined with --json")
+	}
+	dryRun = previewOnly(cmd)
+	return nil
+}
 
+func checkCategoryFlags(cmd *cobra.Command, _ []string) error {
+	for _, flag := range []string{"include-category", "exclude-category"} {
+		if !cmd.Flags().Changed(flag) {
+			continue
+		}
+		names, err := cmd.Flags().GetStringSlice(flag)
+		if err != nil || len(names) == 0 {
+			return fmt.Errorf("--%s requires a category", flag)
+		}
+		if _, err = normalizedNameSet(names); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func previewOnly(cmd *cobra.Command) bool {
+	force, err := cmd.Flags().GetBool("force")
+	return err != nil || !force
+}
+
+func checkApplyFlags(cmd *cobra.Command, _ []string) error {
 	preview, err := cmd.Flags().GetBool("dry-run")
 	if err != nil {
-		return fmt.Errorf("failed to read dry-run flag: %w", err)
+		return err
 	}
-	dryRun = preview
+	if !preview && previewOnly(cmd) {
+		return fmt.Errorf("--dry-run=false requires --force")
+	}
+	if preview && cmd.Flags().Changed("dry-run") && !previewOnly(cmd) {
+		return fmt.Errorf("--dry-run conflicts with --force")
+	}
 	return nil
 }
 
@@ -263,38 +306,47 @@ func ScanAndSave() error {
 
 // ScanAndSaveWithMode runs a scan filtered by mode (quick/deep)
 func ScanAndSaveWithMode(mode string) error {
+	_, _, err := scanAndSave(mode)
+	return err
+}
+
+func scanAndSave(mode string) (*config.SessionCache, *config.Config, error) {
 	if !jsonOut {
 		displayScanHeader(mode)
 	}
 
 	cfg, s, err := initializeScanner()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	categories, err := prepareScanCategories(mode, cfg)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	categories, err = applyCategorySelection(categories, includeCategories, excludeCategories)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
+	if historyRequested() {
+		fmt.Fprintln(os.Stderr, "Warning: cleaning AI Agent Old Sessions permanently deletes saved conversations and resume history.")
+	}
 	scannedAt := time.Now()
 	totalSize, totalFiles, scanResults, err := scanAllCategories(s, categories, scannedAt)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	if err := saveScanResults(totalSize, totalFiles, scanResults, scannedAt); err != nil {
-		return err
+	cache := &config.SessionCache{ScanResults: &scanResults, TotalSize: totalSize, TotalFiles: totalFiles, ScannedAt: scannedAt}
+	if err := saveScanResults(cache); err != nil {
+		return nil, nil, err
 	}
 
 	if !jsonOut {
 		displayScanResults(totalFiles, totalSize)
 	}
-	return nil
+	return cache, cfg, nil
 }
 
 func ListCategories(mode string) error {
@@ -320,7 +372,7 @@ func writeCategoryList(out io.Writer, categories []config.Category) {
 	fmt.Fprintln(out, S.Separator())
 	for _, category := range categories {
 		selected := "deep"
-		if category.Selected {
+		if category.Selected && category.Risk == config.Low && category.Name != config.SessionHistory {
 			selected = "quick"
 		}
 		fmt.Fprintf(out, "%s\t%s\t%s\n", category.Name, category.Risk.String(), selected)
@@ -358,19 +410,19 @@ func initializeScanner() (*config.Config, *scanner.Scanner, error) {
 
 // prepareScanCategories filters and prepares categories based on scan mode
 func prepareScanCategories(mode string, cfg *config.Config) ([]config.Category, error) {
-	allCategories := config.AuthoritativeCategories(cfg)
-
-	// Filter by mode
-	var filteredCategories []config.Category
-	for _, category := range allCategories {
-		if mode == "quick" && !category.Selected {
-			continue // Quick mode: only Selected:true categories (safe, fast)
-		}
-		// Deep mode scans everything (no filter needed)
-		filteredCategories = append(filteredCategories, category)
+	if err := validation.ValidateMode(mode); err != nil {
+		return nil, err
 	}
+	return config.CleanupCategories(cfg, mode, historyRequested()), nil
+}
 
-	return filteredCategories, nil
+func historyRequested() bool {
+	for _, name := range includeCategories {
+		if strings.EqualFold(strings.TrimSpace(name), config.SessionHistory) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanAllCategories scans all provided categories and aggregates results
@@ -458,6 +510,9 @@ func scanAllCategories(s *scanner.Scanner, categories []config.Category, scanned
 		time.Sleep(ScanDelayBetweenCategories)
 	}
 
+	if categoriesScanned == 0 && len(failedCategories) > 0 {
+		return 0, 0, scanResults, fmt.Errorf("all scanned categories failed: %s", strings.Join(failedCategories, "; "))
+	}
 	if jsonOut {
 		done := map[string]any{
 			"files":       totalFiles,
@@ -585,14 +640,7 @@ func jsonContext() context.Context {
 }
 
 // saveScanResults creates and saves the session cache
-func saveScanResults(totalSize uint64, totalFiles int, scanResults config.Category, scannedAt time.Time) error {
-	cache := &config.SessionCache{
-		ScanResults: &scanResults,
-		TotalSize:   totalSize,
-		TotalFiles:  totalFiles,
-		ScannedAt:   scannedAt,
-	}
-
+func saveScanResults(cache *config.SessionCache) error {
 	sessionMgr, err := session.NewManager()
 	if err != nil {
 		return fmt.Errorf("failed to create session manager: %w", err)
@@ -682,6 +730,10 @@ func displayScanResults(totalFiles int, totalSize uint64) {
 
 // CleanSession executes the actual cleaning based on session cache
 func CleanSession(dryRun bool) error {
+	return cleanSession(dryRun, nil, nil)
+}
+
+func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Config) error {
 	modeLabel := "Standard"
 	if scanMode == "quick" {
 		modeLabel = "Quick"
@@ -710,6 +762,13 @@ func CleanSession(dryRun bool) error {
 	if cache.ScanResults == nil {
 		return fmt.Errorf("invalid scan results: missing scan result details")
 	}
+	if reviewed != nil {
+		if !cache.ScannedAt.Equal(reviewed.ScannedAt) {
+			return fmt.Errorf("the reviewed scan was replaced; scan again")
+		}
+		// Use only the reviewed files even if the on-disk cache was edited.
+		cache = reviewed
+	}
 	if !cleanScannedAt.IsZero() && !cache.ScannedAt.Equal(cleanScannedAt) {
 		return fmt.Errorf("the reviewed scan was replaced by a newer one; scan again before cleaning")
 	}
@@ -726,9 +785,11 @@ func CleanSession(dryRun bool) error {
 	// Narrow to the chosen categories before verifying, so the names are
 	// checked against what the scan reported. A chosen category whose files
 	// then all fail verification cleans nothing; it is not an unknown name.
-	cache, err = filterCacheByCategorySelection(cache, includeCategories, excludeCategories)
-	if err != nil {
-		return err
+	if reviewed == nil {
+		cache, err = filterCacheByCategorySelection(cache, includeCategories, excludeCategories)
+		if err != nil {
+			return err
+		}
 	}
 	if cache.TotalFiles == 0 {
 		if !jsonOut {
@@ -745,6 +806,9 @@ func CleanSession(dryRun bool) error {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
+	if rules != nil && !reflect.DeepEqual(rules, cfg) {
+		return fmt.Errorf("configuration changed since review; scan again")
+	}
 	// Re-derive the delete list from config before anything acts on it. The cache
 	// is user-writable and consumed as root, so its paths are claims to verify,
 	// not instructions to follow.
@@ -761,21 +825,9 @@ func CleanSession(dryRun bool) error {
 		return nil
 	}
 
-	// Filter cache by mode if specified
-	if scanMode != "" {
-		cache = filterCacheByMode(cache, cfg, scanMode)
-		if cache.TotalFiles == 0 {
-			if !jsonOut {
-				fmt.Printf("No files to clean in %s mode.\n", scanMode)
-			} else {
-				jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "freed": 0, "errors": []string{}})
-			}
-			return nil
-		}
+	if historyRequested() {
+		fmt.Fprintln(os.Stderr, "Warning: cleaning AI Agent Old Sessions permanently deletes saved conversations and resume history.")
 	}
-
-	c := cleaner.NewCleaner(cfg)
-	ctx := jsonContext()
 
 	if dryRun {
 		cleanBegin(cache, cache.ScanResults.Files, true)
@@ -809,11 +861,26 @@ func CleanSession(dryRun bool) error {
 		}
 
 		fmt.Println("\n💡 Use --force flag to actually delete files:")
-		fmt.Println("   moonbit clean --force")
+		fmt.Print("   moonbit clean --force")
+		if scanMode != "" {
+			fmt.Printf(" --mode %s", scanMode)
+		}
+		if reviewed != nil {
+			fmt.Print(" --rescan")
+		}
+		for _, name := range includeCategories {
+			fmt.Printf(" --include-category '%s'", strings.ReplaceAll(name, "'", "'\\''"))
+		}
+		for _, name := range excludeCategories {
+			fmt.Printf(" --exclude-category '%s'", strings.ReplaceAll(name, "'", "'\\''"))
+		}
+		fmt.Println()
 		return nil
 	}
 
-	// Actual cleaning using cleaner package
+	c := cleaner.NewCleaner(cfg)
+	defer c.Close()
+	ctx := jsonContext()
 	cleanBegin(cache, cache.ScanResults.Files, false)
 	if !jsonOut {
 		fmt.Printf("🗑️  Deleting %d files (%s)...\n",
@@ -923,7 +990,7 @@ func clearSessionCache() error {
 // unusable (stale, unverifiable); individual bad entries are dropped.
 func revalidateSessionCache(cache *config.SessionCache, cfg *config.Config) (*config.SessionCache, error) {
 	verified, report, err := validation.RevalidateCache(
-		cache, config.AuthoritativeCategories(cfg), validation.CacheOptions{})
+		cache, config.CleanupCategories(cfg, scanMode, historyRequested()), validation.CacheOptions{IgnorePatterns: cfg.Scan.IgnorePatterns})
 	if err != nil {
 		return nil, err
 	}
@@ -937,71 +1004,15 @@ func revalidateSessionCache(cache *config.SessionCache, cfg *config.Config) (*co
 	return verified, nil
 }
 
-// filterCacheByMode filters cached files based on clean mode
-func filterCacheByMode(cache *config.SessionCache, cfg *config.Config, mode string) *config.SessionCache {
-	if mode == "" {
-		return cache // No filtering
-	}
-
-	// Build fallback metadata for cache files created before file-level provenance existed.
-	type pathRule struct {
-		path     string
-		risk     config.RiskLevel
-		selected bool
-	}
-	var rules []pathRule
-	for _, cat := range cfg.Categories {
-		for _, path := range cat.Paths {
-			rules = append(rules, pathRule{path: path, risk: cat.Risk, selected: cat.Selected})
-		}
-	}
-
-	// Filter files
-	var filteredFiles []config.FileInfo
-	var filteredSize uint64
-
-	for _, file := range cache.ScanResults.Files {
-		risk := file.CategoryRisk
-		selected := file.CategorySelected
-		if file.CategoryName == "" {
-			risk = config.Low
-			selected = true
-			for _, rule := range rules {
-				if paths.MatchesPathOrDescendant(rule.path, file.Path) {
-					risk = rule.risk
-					selected = rule.selected
-					break
-				}
-			}
-		}
-
-		// Apply mode filter
-		if mode == "quick" && (risk != config.Low || !selected) {
-			continue // Quick mode: only Low risk
-		}
-		// Deep mode includes everything
-
-		filteredFiles = append(filteredFiles, file)
-		filteredSize += file.Size
-	}
-
-	return &config.SessionCache{
-		ScanResults: &config.Category{
-			Name:      cache.ScanResults.Name,
-			Files:     filteredFiles,
-			FileCount: len(filteredFiles),
-			Size:      filteredSize,
-			Risk:      cache.ScanResults.Risk,
-		},
-		TotalSize:  filteredSize,
-		TotalFiles: len(filteredFiles),
-		ScannedAt:  cache.ScannedAt,
-	}
-}
-
 func applyCategorySelection(categories []config.Category, includes, excludes []string) ([]config.Category, error) {
-	includeSet := normalizedNameSet(includes)
-	excludeSet := normalizedNameSet(excludes)
+	includeSet, err := normalizedNameSet(includes)
+	if err != nil {
+		return nil, err
+	}
+	excludeSet, err := normalizedNameSet(excludes)
+	if err != nil {
+		return nil, err
+	}
 	knownNames := make(map[string]string, len(categories))
 	for _, category := range categories {
 		knownNames[normalizeCategoryName(category.Name)] = category.Name
@@ -1051,8 +1062,14 @@ func filterCacheByCategorySelection(cache *config.SessionCache, includes, exclud
 		return nil, fmt.Errorf("category filters require scan cache category metadata; run moonbit scan again")
 	}
 
-	includeSet := normalizedNameSet(includes)
-	excludeSet := normalizedNameSet(excludes)
+	includeSet, err := normalizedNameSet(includes)
+	if err != nil {
+		return nil, err
+	}
+	excludeSet, err := normalizedNameSet(excludes)
+	if err != nil {
+		return nil, err
+	}
 	for name := range includeSet {
 		if _, exists := knownNames[name]; !exists {
 			return nil, fmt.Errorf("unknown category in scan cache: %s", name)
@@ -1092,16 +1109,16 @@ func filterCacheByCategorySelection(cache *config.SessionCache, includes, exclud
 	}, nil
 }
 
-func normalizedNameSet(names []string) map[string]bool {
+func normalizedNameSet(names []string) (map[string]bool, error) {
 	set := make(map[string]bool, len(names))
 	for _, name := range names {
 		normalized := normalizeCategoryName(name)
 		if normalized == "" {
-			continue
+			return nil, fmt.Errorf("category name cannot be empty")
 		}
 		set[normalized] = true
 	}
-	return set
+	return set, nil
 }
 
 func normalizeCategoryName(name string) string {
@@ -1178,11 +1195,7 @@ var journalVacuumCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		size, _ := cmd.Flags().GetString("size")
 		age, _ := cmd.Flags().GetString("time")
-		// Mirror `clean`: preview by default, --force applies.
-		dryRun, _ := cmd.Flags().GetBool("dry-run")
-		if force, _ := cmd.Flags().GetBool("force"); force {
-			dryRun = false
-		}
+		dryRun := previewOnly(cmd)
 
 		if size == "" && age == "" {
 			return fmt.Errorf("specify --size (e.g. 500M) or --time (e.g. 14d)")
@@ -1265,14 +1278,6 @@ var dockerCmd = &cobra.Command{
 	Long:  "Clean unused Docker images, containers, volumes, and build cache using Docker CLI.\n\nBy default this previews the prune command. Pass --force to apply it.",
 }
 
-func dockerDryRun(cmd *cobra.Command) bool {
-	if force, _ := cmd.Flags().GetBool("force"); force {
-		return false
-	}
-	dry, err := cmd.Flags().GetBool("dry-run")
-	return err != nil || dry
-}
-
 func runDockerCleanup(cmd *cobra.Command, operation string) {
 	spec, ok := docker.PruneSpecFor(operation)
 	if !ok {
@@ -1305,7 +1310,7 @@ func runDockerCleanup(cmd *cobra.Command, operation string) {
 	dfCmd.Stderr = os.Stderr
 	_ = dfCmd.Run()
 
-	if dockerDryRun(cmd) {
+	if previewOnly(cmd) {
 		fmt.Printf("\nDRY RUN - would run: docker %s\n", strings.Join(spec.Args, " "))
 		fmt.Println("\n💡 Use --force to actually prune:")
 		fmt.Printf("   moonbit docker %s --force\n", operation)
@@ -1551,7 +1556,8 @@ var duplicatesCleanCmd = &cobra.Command{
 		fmt.Println(S.Info("💡 For each duplicate group, the oldest file will be kept."))
 		fmt.Println(S.Info("   All other duplicates in the group will be removed.\n"))
 
-		var filesToRemove []duplicates.FileInfo
+		var selected []duplicates.DuplicateGroup
+		count := 0
 		totalSpaceToFree := int64(0)
 
 		for i, group := range result.Groups {
@@ -1564,15 +1570,12 @@ var duplicatesCleanCmd = &cobra.Command{
 				utils.HumanizeBytes(uint64(group.TotalSize)))
 
 			// Show files (oldest first, keep first one)
-			groupFilesToRemove := []duplicates.FileInfo{}
-			groupSpaceToFree := int64(0)
 			for j, file := range group.Files {
 				if j == 0 {
 					fmt.Printf("  %s %s %s\n", S.Success("✓ KEEP"), S.Muted("(oldest)"), file.Path)
 				} else {
 					fmt.Printf("  %s %s\n", S.Error("✗ REMOVE"), file.Path)
-					groupFilesToRemove = append(groupFilesToRemove, file)
-					groupSpaceToFree += file.Size
+
 				}
 			}
 
@@ -1589,11 +1592,12 @@ var duplicatesCleanCmd = &cobra.Command{
 			}
 
 			// Add to removal list if confirmed (or if dry-run, add all)
-			filesToRemove = append(filesToRemove, groupFilesToRemove...)
-			totalSpaceToFree += groupSpaceToFree
+			selected = append(selected, group)
+			count += len(group.Files) - 1
+			totalSpaceToFree += group.TotalSize
 		}
 
-		if len(filesToRemove) == 0 {
+		if count == 0 {
 			fmt.Println(S.Info("\n💡 No files selected for removal."))
 			return nil
 		}
@@ -1601,19 +1605,19 @@ var duplicatesCleanCmd = &cobra.Command{
 		// Final confirmation
 		fmt.Printf("\n%s\n", S.Separator())
 		fmt.Printf("%s Summary:\n", S.Bold("📋"))
-		fmt.Printf("  Files to remove: %d\n", len(filesToRemove))
+		fmt.Printf("  Files to remove: %d\n", count)
 		fmt.Printf("  Space to free: %s\n", utils.HumanizeBytes(uint64(totalSpaceToFree)))
 
 		if dryRun {
 			fmt.Printf("\n%s DRY-RUN: Would remove %d files (%s)\n",
 				S.Info("🔒"),
-				len(filesToRemove),
+				count,
 				utils.HumanizeBytes(uint64(totalSpaceToFree)))
 			fmt.Println(S.Info("   Run without --dry-run to actually delete files."))
 			return nil
 		}
 
-		fmt.Printf("\n%s Remove %d duplicate file(s)? [y/N]: ", S.Error("⚠️"), len(filesToRemove))
+		fmt.Printf("\n%s Remove %d duplicate file(s)? [y/N]: ", S.Error("⚠️"), count)
 		var finalResponse string
 		fmt.Scanln(&finalResponse)
 
@@ -1622,29 +1626,9 @@ var duplicatesCleanCmd = &cobra.Command{
 			return nil
 		}
 
-		// Keep this preflight for per-path user feedback; RemoveDuplicates repeats
-		// validation at the destructive-operation boundary.
-		var validatedPaths []duplicates.FileInfo
-		for _, file := range filesToRemove {
-			if err := validation.ValidateFilePath(file.Path); err != nil {
-				fmt.Printf("%s Skipping invalid path: %s (%v)\n", S.Warning("⚠️"), file.Path, err)
-				continue
-			}
-			validatedPaths = append(validatedPaths, file)
-		}
-
-		if len(validatedPaths) == 0 {
-			fmt.Println(S.Error("❌ No valid paths to remove after validation."))
-			return fmt.Errorf("no valid duplicate paths to remove")
-		}
-
-		if len(validatedPaths) < len(filesToRemove) {
-			fmt.Printf("%s %d path(s) failed validation and were skipped.\n", S.Warning("⚠️"), len(filesToRemove)-len(validatedPaths))
-		}
-
 		// Remove duplicates
 		fmt.Printf("\n%s Removing duplicate files...\n", S.Info("🗑️"))
-		removed, freedSpace, errors := duplicates.RemoveDuplicates(validatedPaths)
+		removed, freedSpace, errors := duplicates.RemoveDuplicates(selected)
 
 		fmt.Printf("\n%s\n", S.Separator())
 		if len(errors) > 0 {
@@ -1659,9 +1643,9 @@ var duplicatesCleanCmd = &cobra.Command{
 			fmt.Printf("%s Freed space: %s\n", S.Success("💾"), utils.HumanizeBytes(uint64(freedSpace)))
 		}
 
-		if removed < len(validatedPaths) {
-			fmt.Printf("%s %d file(s) could not be removed\n", S.Warning("⚠️"), len(validatedPaths)-removed)
-			return fmt.Errorf("removed %d of %d selected duplicate files", removed, len(validatedPaths))
+		if removed < count {
+			fmt.Printf("%s %d file(s) could not be removed\n", S.Warning("⚠️"), count-removed)
+			return fmt.Errorf("removed %d of %d selected duplicate files", removed, count)
 		}
 		return nil
 	},
@@ -1678,7 +1662,7 @@ var pkgOrphansCmd = &cobra.Command{
 	Short: "Find and remove orphaned packages",
 	Long:  "Detect and remove packages that were installed as dependencies but are no longer needed",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		dryRun := previewOnly(cmd)
 
 		if !dryRun && !isRunningAsRoot() {
 			fmt.Println("Removing orphaned packages requires root access")
@@ -1695,19 +1679,14 @@ var pkgOrphansCmd = &cobra.Command{
 var pkgKernelsCmd = &cobra.Command{
 	Use:   "kernels",
 	Short: "Remove old kernel versions",
-	Long:  "Remove old kernel versions while keeping the current and one previous (Debian/Ubuntu only)",
-	Run: func(cmd *cobra.Command, args []string) {
-		dryRun, _ := cmd.Flags().GetBool("dry-run")
+	Long:  "Remove older Debian/Ubuntu kernel images of the running flavour, retaining the current and previous release.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		dryRun := previewOnly(cmd)
 
 		if !dryRun && !isRunningAsRoot() {
-			fmt.Println("❌ Removing old kernels requires root access")
-			fmt.Println("")
-			fmt.Println("Please run with sudo:")
-			fmt.Println("  sudo moonbit pkg kernels --force")
-			os.Exit(1)
+			return fmt.Errorf("removing old kernels requires root access")
 		}
-
-		removeOldKernels(dryRun)
+		return removeOldKernels(dryRun, "/boot")
 	},
 }
 
@@ -1722,7 +1701,6 @@ func removeOrphanedPackages(dryRun bool) error {
 	}
 
 	var listCmd *exec.Cmd
-	var listedPackages []byte
 	var removeArgs []string
 
 	if _, err := exec.LookPath("pacman"); err == nil {
@@ -1755,15 +1733,15 @@ func removeOrphanedPackages(dryRun bool) error {
 			}
 			return nil
 		}
-		listedPackages = []byte(strings.Join(orphans, "\n") + "\n")
+		listCmd = exec.Command("pacman", append([]string{"-Rns", "--print"}, orphans...)...)
 		removeArgs = append([]string{"pacman", "-Rns"}, orphans...)
-	} else if _, err := exec.LookPath("apt"); err == nil {
+	} else if _, err := exec.LookPath("apt-get"); err == nil {
 		fmt.Println("📦 Detected: APT (Debian/Ubuntu)")
-		listCmd = exec.Command("apt-mark", "showauto")
-		removeArgs = []string{"apt", "autoremove", "-y"}
+		listCmd = exec.Command("apt-get", "--simulate", "autoremove")
+		removeArgs = []string{"apt-get", "autoremove", "-y"}
 	} else if _, err := exec.LookPath("dnf"); err == nil {
 		fmt.Println("📦 Detected: DNF (Fedora/RHEL)")
-		listCmd = exec.Command("dnf", "repoquery", "--extras")
+		listCmd = exec.Command("dnf", "autoremove", "--assumeno")
 		removeArgs = []string{"dnf", "autoremove", "-y"}
 	} else if _, err := exec.LookPath("zypper"); err == nil {
 		fmt.Println("📦 Detected: Zypper (openSUSE)")
@@ -1785,21 +1763,22 @@ func removeOrphanedPackages(dryRun bool) error {
 		return fmt.Errorf("no supported package manager found")
 	}
 
-	if listCmd != nil || len(listedPackages) > 0 {
-		fmt.Println("\n📋 Orphaned packages:")
-		if listedPackages != nil {
-			fmt.Print(string(listedPackages))
-		} else {
-			listCmd.Stdout = os.Stdout
-			listCmd.Stderr = os.Stderr
-			if err := listCmd.Run(); err != nil {
-				fmt.Printf("\n❌ Failed to list orphaned packages: %v\n", err)
-				if auditLog != nil {
-					auditLog.LogPackageOperation("remove_orphans", removeArgs, "failed", err)
-				}
-				return fmt.Errorf("list orphaned packages: %w", err)
-			}
+	fmt.Println("\nProposed package transaction:")
+	listCmd.Env = append(os.Environ(), "LC_ALL=C")
+	output, err := listCmd.CombinedOutput()
+	fmt.Print(string(output))
+	// DNF reports a deliberately declined transaction as exit status 1.
+	var exit *exec.ExitError
+	message := strings.TrimSpace(string(output))
+	if listCmd.Args[0] == "dnf" && errors.As(err, &exit) && exit.ExitCode() == 1 &&
+		(strings.HasSuffix(message, "Operation aborted.") || strings.HasSuffix(message, "Operation aborted by the user.")) {
+		err = nil
+	}
+	if err != nil {
+		if auditLog != nil {
+			auditLog.LogPackageOperation("remove_orphans", removeArgs, "failed", err)
 		}
+		return fmt.Errorf("preview package transaction: %w", err)
 	}
 
 	if dryRun {
@@ -1817,7 +1796,7 @@ func removeOrphanedPackages(dryRun bool) error {
 
 	if len(removeArgs) > 0 {
 		fmt.Printf("\n🗑️  Running: %s\n", commandLine("sudo", removeArgs...))
-		removeCmd := exec.Command("sudo", removeArgs...)
+		removeCmd := exec.Command(removeArgs[0], removeArgs[1:]...)
 		removeCmd.Stdout = os.Stdout
 		removeCmd.Stderr = os.Stderr
 		cmdErr := removeCmd.Run()
@@ -1839,74 +1818,74 @@ func removeOrphanedPackages(dryRun bool) error {
 	return nil
 }
 
-func removeOldKernels(dryRun bool) {
-	fmt.Println("🧹 Checking for old kernel versions...")
-	removeArgs := []string{"apt", "autoremove", "-y"}
-
-	// Check if this is a Debian/Ubuntu system
-	if _, err := exec.LookPath("apt"); err != nil {
-		fmt.Println("❌ This feature only supports Debian/Ubuntu (APT-based systems)")
-		fmt.Println("   Current system does not have APT package manager")
-		return
-	}
-
-	// Get current kernel version
-	unameCmd := exec.Command("uname", "-r")
-	currentKernel, err := unameCmd.Output()
+func removeOldKernels(dryRun bool, boot string) error {
+	running, err := exec.Command("uname", "-r").Output()
 	if err != nil {
-		fmt.Printf("❌ Could not detect current kernel: %v\n", err)
-		return
+		return fmt.Errorf("detect running kernel: %w", err)
 	}
-
-	currentVersion := string(currentKernel[:len(currentKernel)-1]) // Remove trailing newline
-	fmt.Printf("📌 Current kernel: %s\n", currentVersion)
-
-	// List installed kernels
-	listCmd := exec.Command("dpkg", "--list")
-	output, err := listCmd.Output()
+	current := strings.TrimSpace(string(running))
+	// Only compare numeric Debian/Ubuntu ABI releases of the running
+	// flavour. Skip meta-packages, headers, custom kernels and newer images.
+	version := regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+(-[a-z0-9][a-z0-9.-]*)$`)
+	match := version.FindStringSubmatch(current)
+	if match == nil {
+		return fmt.Errorf("unrecognized running kernel %q", current)
+	}
+	installed, err := exec.Command("dpkg-query", "-W", "-f=${db:Status-Status} ${binary:Package}\n", "linux-image-*").Output()
 	if err != nil {
-		fmt.Printf("❌ Could not list installed packages: %v\n", err)
-		return
+		return fmt.Errorf("list installed Debian kernel images: %w", err)
 	}
-
-	fmt.Println("\n📋 Installed kernel packages:")
-	lines := string(output)
-	kernelCount := 0
-	for _, line := range strings.Split(lines, "\n") {
-		if strings.Contains(line, "linux-image-") || strings.Contains(line, "linux-headers-") {
-			if strings.HasPrefix(line, "ii") {
-				fmt.Println("  " + line)
-				kernelCount++
-			}
+	var releases []string
+	for _, line := range strings.Split(string(installed), "\n") {
+		release, ok := strings.CutPrefix(line, "installed linux-image-")
+		if !ok {
+			continue
+		}
+		if fields := version.FindStringSubmatch(release); fields != nil && fields[1] == match[1] {
+			releases = append(releases, release)
 		}
 	}
-
-	if kernelCount == 0 {
-		fmt.Println("  (none found)")
-		return
+	order := exec.Command("sort", "-Vu")
+	order.Stdin = strings.NewReader(strings.Join(releases, "\n"))
+	output, err := order.Output()
+	if err != nil {
+		return fmt.Errorf("order kernel releases: %w", err)
 	}
-
+	releases = strings.Fields(string(output))
+	index := slices.Index(releases, current)
+	if index < 0 {
+		return fmt.Errorf("running kernel %s has no matching installed image", current)
+	}
+	if index < 2 {
+		fmt.Println("No older kernel images eligible for removal.")
+		return nil
+	}
+	previous := releases[index-1]
+	for _, prefix := range []string{"vmlinuz-", "initrd.img-"} {
+		file := filepath.Join(boot, prefix+previous)
+		if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("cannot verify fallback kernel file %s", file)
+		}
+	}
+	fmt.Printf("Keeping running kernel %s and fallback %s\n", current, previous)
+	args := []string{"--remove"}
+	for _, release := range releases[:index-1] {
+		args = append(args, "linux-image-"+release)
+	}
+	// dpkg refuses dependency conflicts without expanding this removal
+	// into an unrelated autoremove transaction.
 	if dryRun {
-		fmt.Printf("\nDRY RUN - would run: %s\n", commandLine("sudo", removeArgs...))
-		fmt.Println("   This will keep your current kernel and one previous version")
-		fmt.Println("   Use --force to automatically run the command")
-		return
+		fmt.Printf("DRY RUN - would run: %s\n", commandLine("sudo dpkg", args...))
+		args = append([]string{"--no-act"}, args...)
+	} else {
+		fmt.Println(commandLine("sudo dpkg", args...))
 	}
-
-	fmt.Printf("\n🗑️  Running: %s\n", commandLine("sudo", removeArgs...))
-	fmt.Println("   This will remove old kernels while keeping current + one previous")
-
-	autoremoveCmd := exec.Command("sudo", removeArgs...)
-	autoremoveCmd.Stdout = os.Stdout
-	autoremoveCmd.Stderr = os.Stderr
-
-	if err := autoremoveCmd.Run(); err != nil {
-		fmt.Printf("❌ Failed to remove old kernels: %v\n", err)
-		return
+	cmd := exec.Command("dpkg", args...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("kernel image removal: %w", err)
 	}
-
-	fmt.Println("\nOld kernels removed successfully!")
-	fmt.Println("💡 Tip: Your system automatically marks old kernels for autoremoval")
+	return nil
 }
 
 func init() {
@@ -1955,22 +1934,14 @@ func init() {
 	pkgOrphansCmd.Flags().Bool("force", false, "Actually remove orphaned packages")
 	pkgKernelsCmd.Flags().Bool("force", false, "Actually remove old kernels")
 
-	// Override dry-run when --force is used
-	pkgOrphansCmd.PreRun = func(cmd *cobra.Command, args []string) {
-		force, _ := cmd.Flags().GetBool("force")
-		if force {
-			_ = cmd.Flags().Set("dry-run", "false")
-		}
+	for _, c := range []*cobra.Command{journalVacuumCmd, dockerImagesCmd, dockerAllCmd, pkgOrphansCmd, pkgKernelsCmd} {
+		c.PreRunE = checkApplyFlags
 	}
-	pkgKernelsCmd.PreRun = func(cmd *cobra.Command, args []string) {
-		force, _ := cmd.Flags().GetBool("force")
-		if force {
-			_ = cmd.Flags().Set("dry-run", "false")
-		}
-	}
+	scanCmd.PreRunE = checkCategoryFlags
+	cleanCmd.Flags().Bool("rescan", false, "Scan and clean the same files under one lock")
 
 	// Scan mode flags
-	scanCmd.Flags().StringVarP(&scanMode, "mode", "m", "", "Scan mode: 'quick' (safe caches only) or 'deep' (all categories)")
+	scanCmd.Flags().StringVarP(&scanMode, "mode", "m", "", "Scan mode: 'quick' (safe caches only) or 'deep' (excludes conversation history unless explicitly selected)")
 	scanCmd.Flags().BoolVar(&scanNoPrompt, "no-prompt", false, "Do not prompt to clean after scanning")
 	scanCmd.Flags().BoolVar(&listCategories, "list-categories", false, "List categories selected by the current filters and exit")
 	scanCmd.Flags().StringSliceVar(&includeCategories, "include-category", nil, "Only include categories by name (repeat or comma-separate)")
@@ -1979,7 +1950,7 @@ func init() {
 
 	cleanCmd.Flags().BoolVarP(&dryRun, "dry-run", "d", true, "Preview only, don't delete files")
 	cleanCmd.Flags().BoolVarP(&cleanForce, "force", "f", false, "Actually delete files")
-	cleanCmd.Flags().StringVarP(&scanMode, "mode", "m", "", "Clean mode: 'quick' (safe caches only) or 'deep' (all categories)")
+	cleanCmd.Flags().StringVarP(&scanMode, "mode", "m", "", "Clean mode: 'quick' (safe caches only) or 'deep' (excludes conversation history unless explicitly selected)")
 	cleanCmd.Flags().StringSliceVar(&includeCategories, "include-category", nil, "Only clean categories by name (repeat or comma-separate)")
 	cleanCmd.Flags().StringSliceVar(&excludeCategories, "exclude-category", nil, "Exclude categories by name (repeat or comma-separate)")
 	cleanCmd.Flags().BoolVar(&jsonOut, "json", false, "Emit newline-delimited JSON progress events on stdout (cancels when stdin closes)")

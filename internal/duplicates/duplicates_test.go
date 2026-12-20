@@ -315,7 +315,7 @@ func TestRemoveDuplicates(t *testing.T) {
 	}
 
 	// Remove one duplicate
-	removed, freedSpace, errors := RemoveDuplicates([]FileInfo{scannedFile(t, file2)})
+	removed, freedSpace, errors := RemoveDuplicates([]DuplicateGroup{{Files: []FileInfo{scannedFile(t, file1), scannedFile(t, file2)}}})
 
 	if removed != 1 {
 		t.Errorf("Expected 1 file removed, got %d", removed)
@@ -355,6 +355,11 @@ func TestRemoveDuplicatesRejectsParentSymlinkSwap(t *testing.T) {
 	if err := os.WriteFile(scannedPath, []byte("scanned duplicate"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	keep := filepath.Join(t.TempDir(), "keep")
+	if err := os.WriteFile(keep, []byte("scanned duplicate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keeper := scannedFile(t, keep)
 	expected := scannedFile(t, scannedPath)
 	victimPath := filepath.Join(outside, "target.bin")
 	victim := []byte("outside victim")
@@ -368,7 +373,7 @@ func TestRemoveDuplicatesRejectsParentSymlinkSwap(t *testing.T) {
 		t.Skipf("symlinks unsupported: %v", err)
 	}
 
-	removed, _, errs := RemoveDuplicates([]FileInfo{expected})
+	removed, _, errs := RemoveDuplicates([]DuplicateGroup{{Files: []FileInfo{keeper, expected}}})
 	if removed != 0 || len(errs) != 1 {
 		t.Fatalf("changed path should be rejected, removed=%d errors=%v", removed, errs)
 	}
@@ -390,6 +395,11 @@ func TestRemoveDuplicatesRejectsInPlaceContentChange(t *testing.T) {
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
+	keep := filepath.Join(t.TempDir(), "keep")
+	if err := os.WriteFile(keep, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	keeper := scannedFile(t, keep)
 	expected := scannedFile(t, path)
 	statBefore, err := os.Stat(path)
 	if err != nil {
@@ -410,7 +420,7 @@ func TestRemoveDuplicatesRejectsInPlaceContentChange(t *testing.T) {
 		t.Fatal("test mutation must keep the file identity and size unchanged")
 	}
 
-	removed, _, errs := RemoveDuplicates([]FileInfo{expected})
+	removed, _, errs := RemoveDuplicates([]DuplicateGroup{{Files: []FileInfo{keeper, expected}}})
 	if removed != 0 || len(errs) != 1 {
 		t.Fatalf("changed contents should be rejected, removed=%d errors=%v", removed, errs)
 	}
@@ -484,5 +494,45 @@ func TestScanOptionsMinSize(t *testing.T) {
 	// Should only scan the large file
 	if result.FilesScanned != 1 {
 		t.Errorf("Expected 1 file scanned (>= 1KB), got %d", result.FilesScanned)
+	}
+}
+
+func TestDuplicateSurvivor(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(child, "one")
+	if err := os.WriteFile(path, []byte("only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	result, err := NewScanner(ScanOptions{Paths: []string{root, root, child}, MinSize: 1}).Scan(make(chan ScanProgress, 20))
+	if err != nil || result.Incomplete || result.FilesScanned != 1 || len(result.Groups) != 0 {
+		t.Fatalf("%+v %v", result, err)
+	}
+	keep := filepath.Join(root, "keep")
+	if err := os.WriteFile(keep, []byte("only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	groups := []DuplicateGroup{{Files: []FileInfo{scannedFile(t, keep), scannedFile(t, path)}}}
+	if err := os.WriteFile(keep, []byte("edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			if err := os.Remove(keep); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, _, errs := RemoveDuplicates(groups); n != 0 || len(errs) != 1 {
+			t.Fatalf("%d %v", n, errs)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "only" {
+			t.Fatalf("%s %v", data, err)
+		}
 	}
 }

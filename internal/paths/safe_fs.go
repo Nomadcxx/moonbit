@@ -186,6 +186,42 @@ func ReadDir(path string) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
+// AtomicWriteUserFile assigns ownership to newly created state under
+// the invoking home. Never chown an existing directory or a published name.
+func AtomicWriteUserFile(path string, dirPerm, perm os.FileMode, write func(*os.File) error) error {
+	if path == "" || write == nil {
+		return &os.PathError{Op: "write", Path: path, Err: syscall.EINVAL}
+	}
+	uid, gid, elevated := OwnerID()
+	if !elevated {
+		if os.Geteuid() == 0 && (os.Getenv("SUDO_USER") != "" || os.Getenv("PKEXEC_UID") != "") {
+			return fmt.Errorf("cannot resolve invoking account")
+		}
+		uid, gid = -1, -1
+	} else {
+		home, err := HomeDir()
+		if err != nil || !IsWithin(home, path) {
+			return fmt.Errorf("refusing elevated user state outside invoking home: %s", path)
+		}
+	}
+	fd, err := openDirOwned(filepath.Dir(path), true, dirPerm, uid, gid)
+	if err != nil {
+		return &os.PathError{Op: "create state directory", Path: filepath.Dir(path), Err: err}
+	}
+	if err := syscall.Close(fd); err != nil {
+		return err
+	}
+	return AtomicWriteFile(path, perm, func(file *os.File) error {
+		if err := write(file); err != nil {
+			return err
+		}
+		if elevated {
+			return file.Chown(uid, gid)
+		}
+		return nil
+	})
+}
+
 // AtomicWriteFile writes through a temporary regular file in the destination
 // directory, then replaces the destination with one rename. A failed write
 // leaves any existing destination untouched.
@@ -283,6 +319,10 @@ func AtomicWriteFile(path string, perm os.FileMode, write func(*os.File) error) 
 }
 
 func openDir(path string, create bool, perm os.FileMode) (int, error) {
+	return openDirOwned(path, create, perm, -1, -1)
+}
+
+func openDirOwned(path string, create bool, perm os.FileMode, uid, gid int) (int, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return -1, err
@@ -300,12 +340,18 @@ func openDir(path string, create bool, perm os.FileMode) (int, error) {
 		next, openErr := syscall.Openat(fd, part,
 			syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if errors.Is(openErr, syscall.ENOENT) && create {
-			if mkdirErr := syscall.Mkdirat(fd, part, uint32(perm.Perm())); mkdirErr != nil && !errors.Is(mkdirErr, syscall.EEXIST) {
+			mkdirErr := syscall.Mkdirat(fd, part, uint32(perm.Perm()))
+			if mkdirErr != nil && !errors.Is(mkdirErr, syscall.EEXIST) {
 				_ = syscall.Close(fd)
 				return -1, mkdirErr
 			}
 			next, openErr = syscall.Openat(fd, part,
 				syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+			if openErr == nil && mkdirErr == nil && uid >= 0 {
+				if openErr = syscall.Fchown(next, uid, gid); openErr != nil {
+					_ = syscall.Close(next)
+				}
+			}
 		}
 		if openErr != nil {
 			_ = syscall.Close(fd)

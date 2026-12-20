@@ -9,36 +9,53 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Nomadcxx/moonbit/internal/paths"
 	"golang.org/x/sys/unix"
 )
 
 // Path is the lock file. /run/moonbit is the daemon's runtime directory; the
 // lock is created there by whichever moonbit runs first.
-var Path = "/run/moonbit/op.lock"
+const systemLock = "/run/moonbit/op.lock"
+
+var Path = systemLock
 
 // ErrBusy reports that another moonbit process holds the lock. Its text is
 // the daemon's long-standing busy message, which panels already recognise.
 var ErrBusy = errors.New("another operation in progress")
 
-// TryAcquire takes the lock without waiting and returns its release. A
-// process that cannot create the lock file, such as an unprivileged CLI run,
-// proceeds unlocked: it cannot touch the root session cache either.
+// TryAcquire takes the lock without waiting. Ordinary users cannot
+// create files under /run, so serialize their local work in their cache.
 func TryAcquire() (func(), error) {
-	_ = os.MkdirAll(filepath.Dir(Path), 0o755)
+	path := Path
+	perm := os.FileMode(0755)
+	if path == systemLock && os.Geteuid() != 0 {
+		cache, err := paths.CacheFile()
+		if err != nil {
+			return nil, err
+		}
+		path = filepath.Join(filepath.Dir(cache), "op.lock")
+		perm = 0700
+	}
+	if err := paths.MkdirAll(filepath.Dir(path), perm); err != nil {
+		return nil, err
+	}
 	// 0600: flock(2) does not need a writable fd, so a world-readable lock
 	// can be pinned LOCK_EX by any local user. The directory stays 0755 so
 	// the panel socket under /run/moonbit remains connectable.
-	f, err := os.OpenFile(Path, os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC, 0o600)
+	f, err := paths.OpenFile(path, os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return func() {}, nil
+		return nil, err
 	}
-	_ = f.Chmod(0o600)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, ErrBusy
 		}
-		return func() {}, nil
+		return nil, err
 	}
 	return func() {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)

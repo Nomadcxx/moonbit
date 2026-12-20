@@ -9,31 +9,11 @@ Automated system cleaning with systemd. Two operational modes available:
 
 ## Scope: what automation cleans
 
-**Timer and daemon modes clean what their own config lists, with the same
-reach as `sudo moonbit`.**
+System units run as root with `HOME=/root`. The service config lives at `/var/lib/moonbit/config/moonbit/config.toml`. Home-relative categories resolve under `/root`. The cleaner protects other users' homes, so adding a path under `/home` to the service config can block the entire cleanup.
 
-The units run as root with `Environment=HOME=/root` and no `SUDO_USER`, and
-read their config from `/var/lib/moonbit/config/moonbit/config.toml`. A config
-generated there resolves every home-relative category (User Cache, Thumbnails,
-Trash, npm, pip, cargo, gradle, go-build, fontconfig, mesa, and the
-per-application caches) under `/root`. A config that names your paths, for
-example one written by a `sudo moonbit` run, cleans those paths too: the units
-no longer mount `/home` read-only, so a scheduled clean reaches what the TUI
-reaches. Only `/usr`, `/boot` and `/etc` stay read-only (`ProtectSystem=full`).
+The weekly timer runs `moonbit clean --force --mode quick --rescan`. MoonBit holds one lock through scanning and deletion. If another operation holds the lock, the service fails without cleaning a previous scan. After upgrading, install the updated service file and run `sudo systemctl daemon-reload`.
 
-Every path is still re-checked against the root-owned config between scan and
-clean, symlinks are never followed, and logs a process holds open are
-truncated rather than unlinked. A scheduled run cannot know which caches a live
-session is using, so keep home-relative categories in the units' config to the
-ones you are happy to clear on a schedule. The desktop panel and the TUI clean
-your caches on demand from your own config:
-
-```bash
-moonbit scan && moonbit clean --force
-```
-
-If you want that on a schedule, use a *user* systemd unit running in your own
-session (`systemctl --user`), not the system units here.
+Use the TUI or `moonbit scan` to review and clean your own caches.
 
 ## Installation
 

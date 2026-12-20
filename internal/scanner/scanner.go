@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/Nomadcxx/moonbit/internal/config"
@@ -112,7 +111,7 @@ type Scanner struct {
 // NewScanner creates a new scanner instance
 func NewScanner(cfg *config.Config) *Scanner {
 	return &Scanner{
-		filter: compileIgnoreFilter(cfg.Scan.IgnorePatterns),
+		filter: config.CompileIgnoreFilter(cfg.Scan.IgnorePatterns),
 		fs:     &OsFileSystem{},
 	}
 }
@@ -120,24 +119,9 @@ func NewScanner(cfg *config.Config) *Scanner {
 // NewScannerWithFs creates a new scanner instance with a specific filesystem
 func NewScannerWithFs(cfg *config.Config, fs FileSystem) *Scanner {
 	return &Scanner{
-		filter: compileIgnoreFilter(cfg.Scan.IgnorePatterns),
+		filter: config.CompileIgnoreFilter(cfg.Scan.IgnorePatterns),
 		fs:     fs,
 	}
-}
-
-func compileIgnoreFilter(patterns []string) *regexp.Regexp {
-	cleaned := make([]string, 0, len(patterns))
-	for _, pattern := range patterns {
-		if pattern != "" {
-			cleaned = append(cleaned, regexp.QuoteMeta(pattern))
-		}
-	}
-	if len(cleaned) == 0 {
-		return nil
-	}
-	// Literal path components, not unanchored regex substrings. Default
-	// ".git" otherwise matches /git in ~/.cargo/git/db and any char+git.
-	return regexp.MustCompile(`(?:^|/)(?:` + strings.Join(cleaned, "|") + `)(?:/|$)`)
 }
 
 func (s *Scanner) isIgnored(path string) bool {
@@ -200,6 +184,10 @@ func (s *Scanner) scanPath(ctx context.Context, pathPattern string, stats *confi
 }
 
 func (s *Scanner) walkDirectoryWithRules(ctx context.Context, rootPath string, stats *config.Category, progressCh chan<- ScanMsg, rules categoryRules, seenPaths map[string]struct{}) error {
+	// A glob can start the walk below a pruned directory.
+	if config.ExcludedPath(rootPath, rules.excludes) {
+		return nil
+	}
 	if info, err := s.fs.Stat(rootPath); err != nil {
 		if os.IsNotExist(err) {
 			// Silently skip non-existent paths (normal for wildcard patterns)

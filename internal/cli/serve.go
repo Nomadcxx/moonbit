@@ -56,6 +56,9 @@ type panelRequest struct {
 // package globals the CLI flags feed, for the duration of fn. runPanelOp
 // serializes operations via opSem, so the temporary mutation is safe.
 func withPanelCategories(cats []string, fn func() error) error {
+	if cats != nil && len(cats) == 0 {
+		return fmt.Errorf("empty category selection")
+	}
 	if len(cats) == 0 {
 		return fn()
 	}
@@ -150,6 +153,15 @@ func servePanel(r io.Reader, w io.Writer, privileged bool) {
 		})
 	case "clean":
 		runPanelOp(w, br, "panel_clean", []string{fmt.Sprintf("force=%t", req.Force)}, func() error {
+			if err := validation.ValidateMode(req.Mode); err != nil {
+				return err
+			}
+			if req.Force && req.ScannedAt.IsZero() {
+				return fmt.Errorf("live cleanup requires the reviewed scan timestamp")
+			}
+			prev := scanMode
+			scanMode = req.Mode
+			defer func() { scanMode = prev }()
 			if daemonState != nil {
 				daemonState.setLastCleanTime(time.Now())
 				daemonState.incrementCleanCount()
@@ -218,9 +230,7 @@ func lastLine(s string) string {
 	return lines[len(lines)-1]
 }
 
-// panelSchedule enables or disables the daemon or the timers, as the TUI's
-// Schedule screen does. The units conflict, so systemd stops one mode when
-// the other starts.
+// panelSchedule uses the same schedule transitions as the installer and TUI.
 func panelSchedule(w io.Writer, target, action string) {
 	if action != "enable" && action != "disable" {
 		writePanelEvent(w, "error", map[string]any{"msg": "schedule action must be enable or disable"})

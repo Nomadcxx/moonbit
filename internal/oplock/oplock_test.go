@@ -75,13 +75,12 @@ func TestExistingWorldReadableLockIsTightened(t *testing.T) {
 	}
 }
 
-func TestUnwritableLockProceedsUnlocked(t *testing.T) {
+func TestUnwritableLockFailsClosed(t *testing.T) {
 	orig := Path
 	Path = "/proc/moonbit-cannot-exist/op.lock"
 	defer func() { Path = orig }()
 	release, err := TryAcquire()
-	if err != nil || release == nil {
-		t.Fatalf("unwritable lock: err = %v, release set = %t; want to proceed", err, release != nil)
+	if err == nil || release != nil {
+		t.Fatal("unwritable lock must block the operation")
 	}
-	release()
 }

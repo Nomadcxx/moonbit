@@ -183,11 +183,11 @@ func TestEndToEndTamperedCacheIsRejected(t *testing.T) {
 			ShredEnabled: true,
 			Files: []config.FileInfo{
 				{Path: legit, Size: uint64(legitInfo.Size()),
-					ModTime: legitInfo.ModTime().Format(time.RFC3339), CategoryName: "Test Cache"},
+					ModTime: legitInfo.ModTime().Format(time.RFC3339Nano), FileID: paths.FileID(legitInfo), CategoryName: "Test Cache"},
 				{Path: systemFile, Size: uint64(sysInfo.Size()),
-					ModTime: sysInfo.ModTime().Format(time.RFC3339), CategoryName: "Test Cache"},
+					ModTime: sysInfo.ModTime().Format(time.RFC3339Nano), FileID: paths.FileID(sysInfo), CategoryName: "Test Cache"},
 				{Path: otherUserDoc, Size: uint64(docInfo.Size()),
-					ModTime: docInfo.ModTime().Format(time.RFC3339), CategoryName: "Test Cache"},
+					ModTime: docInfo.ModTime().Format(time.RFC3339Nano), FileID: paths.FileID(docInfo), CategoryName: "Test Cache"},
 			},
 		},
 		TotalFiles: 3,
@@ -298,7 +298,7 @@ func TestRevalidateSessionCacheWrapper(t *testing.T) {
 			Name: "Total Cleanable",
 			Files: []config.FileInfo{{
 				Path: p, Size: 64,
-				ModTime:      info.ModTime().Format(time.RFC3339),
+				ModTime: info.ModTime().Format(time.RFC3339Nano), FileID: paths.FileID(info),
 				CategoryName: "Test Cache",
 			}},
 		},

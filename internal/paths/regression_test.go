@@ -381,3 +381,34 @@ func TestMatchesPathOrDescendantUsesGlobRootsAndComponentBoundaries(t *testing.T
 		})
 	}
 }
+
+func TestStateWriteStaysInOriginalDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	outside := filepath.Join(root, "outside")
+	if err := os.Mkdir(outside, 0700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(outside, "state.json")
+	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := AtomicWriteUserFile(filepath.Join(dir, "state.json"), 0700, 0600, func(f *os.File) error {
+		if err := os.Rename(dir, dir+".moved"); err != nil {
+			return err
+		}
+		if err := os.Symlink(outside, dir); err != nil {
+			return err
+		}
+		_, err := f.WriteString("new")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{victim: "keep", filepath.Join(dir+".moved", "state.json"): "new"} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("%s: %q %v", path, data, err)
+		}
+	}
+}

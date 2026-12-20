@@ -216,7 +216,15 @@ func TestOldCLIVersionsKeepsActiveAndNewest(t *testing.T) {
 
 	// copilot: no pointer, newest is active.
 	copilotOld := put(".cache/copilot/pkg/linux-x64/1.0.86", 2*time.Hour, true)
-	put(".cache/copilot/pkg/linux-x64/1.0.91", time.Hour, true)
+	newest := put(".cache/copilot/pkg/linux-x64/1.0.91", time.Hour, true)
+	for _, dir := range []string{copilotOld, newest} {
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "index.js"), nil, 0644))
+		require.NoError(t, os.Chtimes(dir, info.ModTime(), info.ModTime()))
+	}
+	put(".cache/copilot/pkg/linux-x64/Documents", 3*time.Hour, true)
+	put(".cache/copilot/pkg/linux-x64/0.0.1", 3*time.Hour, true)
 
 	assert.ElementsMatch(t, []string{oldest, copilotOld}, oldCLIVersions(home))
 
@@ -269,4 +277,24 @@ func TestFilteredCategoryDoesNotCoverDetectedOne(t *testing.T) {
 	thumbs := Category{Name: "Thumbnail Cache", Paths: []string{"/home/u/.cache/thumbnails"}}
 	narrowed := Category{Name: "Thumbnails", Paths: []string{"/home/u/.cache/thumbnails"}, Filters: []string{`\.png$`}}
 	assert.True(t, coveredByConfig(thumbs, []Category{narrowed}))
+}
+
+func TestRedirectedVersionStore(t *testing.T) {
+	for _, outside := range []bool{false, true} {
+		home := t.TempDir()
+		target := filepath.Join(home, "Documents")
+		if outside {
+			target = t.TempDir()
+		}
+		for i, version := range []string{"1.0", "2.0"} {
+			dir := filepath.Join(target, "pkg/linux-x64", version)
+			require.NoError(t, os.MkdirAll(dir, 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "index.js"), nil, 0600))
+			stamp := time.Unix(int64(i+1), 0)
+			require.NoError(t, os.Chtimes(dir, stamp, stamp))
+		}
+		require.NoError(t, os.Mkdir(filepath.Join(home, ".cache"), 0755))
+		require.NoError(t, os.Symlink(target, filepath.Join(home, ".cache/copilot")))
+		assert.Empty(t, oldCLIVersions(home))
+	}
 }

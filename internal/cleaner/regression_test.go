@@ -46,7 +46,7 @@ func revalidatedCategory(t *testing.T, path string, category config.Category) *c
 		ScanResults: &config.Category{
 			Name: categoryName,
 			Files: []config.FileInfo{{
-				Path: path, Size: uint64(info.Size()), ModTime: info.ModTime().Format(time.RFC3339), CategoryName: categoryName,
+				Path: path, Size: uint64(info.Size()), ModTime: info.ModTime().Format(time.RFC3339Nano), FileID: paths.FileID(info), CategoryName: categoryName,
 			}},
 		},
 		ScannedAt: time.Now(),
@@ -482,5 +482,41 @@ func TestTruncateFileRefusesSymlink(t *testing.T) {
 	st, _ := os.Stat(target)
 	if st.Size() != 256 {
 		t.Error("truncateFile truncated through a symlink")
+	}
+}
+
+func TestInPlaceWritesRequireUniqueInode(t *testing.T) {
+	c := &Cleaner{safetyConfig: GetDefaultSafetyConfig()}
+	root := t.TempDir()
+	path, alias := filepath.Join(root, "selected"), filepath.Join(root, "outside")
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	record := revalidatedCategory(t, path, config.Category{Name: "Test", Paths: []string{path}}).Files[0]
+	if _, err := c.truncateScannedFile(record); err == nil {
+		t.Fatal("truncated hard link")
+	}
+	if _, err := c.deleteScannedFile(record, true); err == nil {
+		t.Fatal("shredded hard link")
+	}
+	if data, err := os.ReadFile(alias); err != nil || string(data) != "keep" {
+		t.Fatalf("alias changed: %q %v", data, err)
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.deleteScannedFile(record, true); err != nil || n != 4 {
+		t.Fatalf("shred: %d %v", n, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("shredded file still present")
+	}
+	for _, journal := range []string{"/run/log/journal/active", "/var/log/journal/active"} {
+		if !c.isProtectedPath(journal) {
+			t.Fatalf("journal is not protected: %s", journal)
+		}
 	}
 }

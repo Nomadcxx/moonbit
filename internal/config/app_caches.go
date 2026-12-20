@@ -291,7 +291,7 @@ func AppCacheCategories(userHome string) []Category {
 			// sessions. Gemini's and Qwen's tmp are left out on purpose: they
 			// hold the user's named /chat save checkpoints. Claude prunes its own
 			// transcripts (cleanupPeriodDays), so it is not listed.
-			Name: "AI Agent Old Sessions",
+			Name: SessionHistory,
 			Roots: []string{
 				userHome + "/.codex/sessions",
 				userHome + "/.codex/archived_sessions",

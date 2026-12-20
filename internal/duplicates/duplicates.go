@@ -102,6 +102,7 @@ func (s *Scanner) Scan(progressCh chan<- ScanProgress) (*ScanResult, error) {
 	// Phase 1: Collect all files and group by size
 	progressCh <- ScanProgress{Phase: "Collecting files..."}
 
+	seen := make(map[string]bool)
 	sizeMap := make(map[int64][]FileInfo)
 	filesScanned := 0
 	bytesScanned := int64(0)
@@ -142,11 +143,20 @@ func (s *Scanner) Scan(progressCh chan<- ScanProgress) (*ScanResult, error) {
 				}
 			}
 
+			id := paths.FileID(info)
+			if id == "" {
+				scanErrors = append(scanErrors, path+": missing file identity")
+				return nil
+			}
+			if seen[id] {
+				return nil
+			}
+			seen[id] = true
 			fileInfo := FileInfo{
 				Path:    path,
 				Size:    info.Size(),
 				ModTime: info.ModTime().UnixNano(),
-				FileID:  paths.FileID(info),
+				FileID:  id,
 			}
 
 			sizeMap[info.Size()] = append(sizeMap[info.Size()], fileInfo)
@@ -333,65 +343,75 @@ func matchesScannedIdentity(info os.FileInfo, expected FileInfo) error {
 	return nil
 }
 
-// RemoveDuplicates removes selected duplicate files that still match their scan records.
-func RemoveDuplicates(filesToRemove []FileInfo) (int, int64, []string) {
-	removed := 0
-	freedSpace := int64(0)
-	var removeErrors []string
-
-	for _, expected := range filesToRemove {
-		if err := validation.ValidateFilePath(expected.Path); err != nil {
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", expected.Path, err))
-			continue
-		}
-		if expected.FileID == "" || expected.Hash == "" {
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: missing scan identity", expected.Path))
-			continue
-		}
-
-		file, err := paths.OpenFile(expected.Path, os.O_RDONLY, 0)
-		if err != nil {
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", expected.Path, err))
-			continue
-		}
-		info, err := file.Stat()
-		if err != nil {
-			file.Close()
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: failed to stat file: %v", expected.Path, err))
-			continue
-		}
-		if err := matchesScannedIdentity(info, expected); err != nil {
-			file.Close()
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", expected.Path, err))
-			continue
-		}
-		hash, err := hashOpenFile(file)
-		if err != nil {
-			file.Close()
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: failed to hash file: %v", expected.Path, err))
-			continue
-		}
-		if hash != expected.Hash {
-			file.Close()
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: file contents changed since duplicate scan", expected.Path))
-			continue
-		}
-		if err := file.Close(); err != nil {
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: failed to close file: %v", expected.Path, err))
-			continue
-		}
-		size := info.Size()
-
-		if err := paths.RemoveIf(expected.Path, func(info os.FileInfo) error {
-			return matchesScannedIdentity(info, expected)
-		}); err != nil {
-			removeErrors = append(removeErrors, fmt.Sprintf("%s: %v", expected.Path, err))
-			continue
-		}
-
-		removed++
-		freedSpace += size
+func verifyCopy(expected FileInfo) error {
+	if err := validation.ValidateFilePath(expected.Path); err != nil {
+		return err
 	}
+	if expected.FileID == "" || expected.Hash == "" {
+		return fmt.Errorf("missing scan identity")
+	}
+	file, err := paths.OpenFile(expected.Path, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if err := matchesScannedIdentity(info, expected); err != nil {
+		return err
+	}
+	hash, err := hashOpenFile(file)
+	if err != nil {
+		return err
+	}
+	if hash != expected.Hash {
+		return fmt.Errorf("file contents changed since duplicate scan")
+	}
+	// A rename during hashing can leave an open but unlinked survivor.
+	current, err := paths.OpenFile(expected.Path, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer current.Close()
+	info, err = current.Stat()
+	if err != nil {
+		return err
+	}
+	return matchesScannedIdentity(info, expected)
+}
 
-	return removed, freedSpace, removeErrors
+// RemoveDuplicates verifies the retained copy again before each unlink.
+func RemoveDuplicates(groups []DuplicateGroup) (removed int, freed int64, failures []string) {
+	for _, group := range groups {
+		if len(group.Files) < 2 {
+			failures = append(failures, "missing duplicate or keeper")
+			continue
+		}
+		keeper := group.Files[0]
+		for _, file := range group.Files[1:] {
+			if file.FileID == keeper.FileID || file.Hash != keeper.Hash {
+				failures = append(failures, file.Path+": no distinct matching keeper")
+				continue
+			}
+			if err := verifyCopy(file); err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", file.Path, err))
+				continue
+			}
+			if err := verifyCopy(keeper); err != nil {
+				failures = append(failures, fmt.Sprintf("keeper %s: %v", keeper.Path, err))
+				break
+			}
+			if err := paths.RemoveIf(file.Path, func(info os.FileInfo) error {
+				return matchesScannedIdentity(info, file)
+			}); err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", file.Path, err))
+				continue
+			}
+			removed++
+			freed += file.Size
+		}
+	}
+	return removed, freed, failures
 }

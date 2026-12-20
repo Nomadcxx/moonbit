@@ -174,3 +174,46 @@ func categoryNames(categories []Category) []string {
 	}
 	return names
 }
+
+func TestCustomCategoryDefaultsAndLogMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, bad := range []string{"[[categories]]\nname='Missing paths'", "[[categories]]\nname='Typo'\npaths=['/tmp']\nselcted=true"} {
+		require.NoError(t, os.WriteFile(path, []byte(bad), 0600))
+		_, err := Load(path)
+		require.Error(t, err)
+	}
+	require.NoError(t, os.WriteFile(path, []byte("categories=[]"), 0600))
+	empty, err := Load(path)
+	require.NoError(t, err)
+	require.Empty(t, empty.Categories)
+	cfg := DefaultConfig()
+	cfg.Categories = []Category{
+		{Name: "Opt out", Paths: []string{"/tmp/test"}},
+		{Name: "Docker Container Logs", Paths: []string{"/var/lib/docker/containers"}, Filters: []string{`\.log$`}},
+		{Name: "Systemd Journal", Paths: []string{"/var/log/journal"}},
+		{Name: "System Logs", Paths: []string{"/var/log"}, Selected: true, Filters: []string{`\.(log|old|backup)$`, `^syslog`, `^messages`, `^daemon\.log`}},
+		{Name: "Application Logs", Paths: []string{"/tmp/xorg"}, Selected: true, Filters: []string{`\.log$`, `\.old$`}},
+	}
+	require.NoError(t, Save(cfg, path))
+	got, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, cfg.Categories[0], got.Categories[0])
+	assert.Nil(t, categoryNamed(got, "Systemd Journal"))
+	assert.Equal(t, ActionTruncate, categoryNamed(got, "Docker Container Logs").Action)
+	logs := categoryNamed(got, "System Logs")
+	require.NotNil(t, logs)
+	assert.False(t, logs.Selected)
+	assert.Equal(t, Medium, logs.Risk)
+	assert.Equal(t, rotatedLogFilters(), logs.Filters)
+	assert.Contains(t, categoryNamed(got, "Application Logs").ExcludePatterns, `\.log$`)
+}
+
+func TestFirstRunRulesSurviveReload(t *testing.T) {
+	t.Setenv("MOONBIT_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.toml")
+	first, err := Load(path)
+	require.NoError(t, err)
+	next, err := LoadReadOnly(path)
+	require.NoError(t, err)
+	require.Equal(t, first, next)
+}

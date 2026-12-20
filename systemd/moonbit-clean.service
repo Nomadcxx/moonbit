@@ -17,9 +17,8 @@ CacheDirectory=moonbit
 RuntimeDirectory=moonbit
 # Keep /run/moonbit/op.lock: the TUI or the panel may hold it across a stop.
 RuntimeDirectoryPreserve=yes
-# Run with --force to actually clean (not dry-run)
-ExecStartPre=/usr/local/bin/moonbit scan --mode quick --no-prompt
-ExecStart=/usr/local/bin/moonbit clean --force --mode quick
+# Hold one operation lock from discovery through deletion.
+ExecStart=/usr/local/bin/moonbit clean --force --mode quick --rescan
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=moonbit-clean

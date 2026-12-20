@@ -87,8 +87,9 @@ func sortStrings(s []string) {
 // CacheOptions tunes revalidation. The zero value uses DefaultMaxCacheAge and
 // the current wall clock.
 type CacheOptions struct {
-	MaxAge time.Duration
-	Now    time.Time
+	IgnorePatterns []string
+	MaxAge         time.Duration
+	Now            time.Time
 }
 
 func (o CacheOptions) maxAge() time.Duration {
@@ -227,16 +228,6 @@ func (rc *resolvedCategory) matchesFilters(path string) bool {
 	return false
 }
 
-func (rc *resolvedCategory) isExcluded(path string) bool {
-	slashed := filepath.ToSlash(path)
-	for _, re := range rc.excludes {
-		if re.MatchString(slashed) {
-			return true
-		}
-	}
-	return false
-}
-
 // RestorePathValidator compiles category path rules once for a restore.
 type RestorePathValidator struct {
 	categories map[string]*resolvedCategory
@@ -279,7 +270,7 @@ func (v *RestorePathValidator) ValidatePath(path, categoryName string) error {
 	if !allowed {
 		return fmt.Errorf("restore path %q is outside category %q", path, categoryName)
 	}
-	if rc.isExcluded(cleanPath) {
+	if config.ExcludedPath(cleanPath, rc.excludes) {
 		return fmt.Errorf("restore path %q is excluded by category %q", path, categoryName)
 	}
 	if !rc.matchesFilters(cleanPath) {
@@ -321,6 +312,7 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid category rules: %w", err)
 	}
+	ignored := config.CompileIgnoreFilter(opts.IgnorePatterns)
 	report := newReport()
 
 	files := cache.ScanResults.Files
@@ -373,7 +365,7 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 			report.drop(DropOutsideCategory, file.Path)
 			continue
 		}
-		if rc.isExcluded(literal) {
+		if (ignored != nil && ignored.MatchString(filepath.ToSlash(literal))) || config.ExcludedPath(literal, rc.excludes) {
 			report.drop(DropExcluded, file.Path)
 			continue
 		}
@@ -396,17 +388,9 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 			report.drop(DropChanged, file.Path)
 			continue
 		}
-		if file.ModTime != "" {
-			// New scans carry FileID and RFC3339Nano timestamps. Older caches have
-			// only second precision, so retain their previous comparison semantics.
-			format := time.RFC3339
-			if file.FileID != "" {
-				format = time.RFC3339Nano
-			}
-			if info.ModTime().Format(format) != file.ModTime {
-				report.drop(DropChanged, file.Path)
-				continue
-			}
+		if file.FileID == "" || info.ModTime().Format(time.RFC3339Nano) != file.ModTime {
+			report.drop(DropChanged, file.Path)
+			continue
 		}
 		pathKey, err := filepath.Abs(realPath)
 		if err != nil {

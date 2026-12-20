@@ -124,13 +124,13 @@ MOONBIT_TERMINAL="myterm --exec-flag" moonbit --launcher
 
 Set it in `~/.config/environment.d/moonbit.conf` to make it stick.
 
-The TUI offers two scan modes:
-- **Quick Scan** - Fast scan of conservative, commonly safe cleanup categories
+The TUI offers two scan modes.
+- **Quick Scan** includes only categories marked `selected = true` with Low risk.
 - **Deep Scan** - Comprehensive scan including logs, system caches, deep-only app caches, and old coding-harness CLI versions
 
 On Select Categories, **Shift+X** opens a popup of files the highlighted category would clean. Esc or Shift+X closes it.
 
-The Schedule screen can enable or disable moonbit's systemd timer and daemon modes, and it warns if both automation modes are active.
+When you enable the daemon or timers, MoonBit disables the other schedule. Choosing Manual in the installer stops and disables both.
 
 ### CLI Commands
 
@@ -138,7 +138,7 @@ The Schedule screen can enable or disable moonbit's systemd timer and daemon mod
 # Scanning
 moonbit scan                    # Standard scan
 moonbit scan --mode quick       # Quick scan (safe caches only)
-moonbit scan --mode deep        # Deep scan (all categories)
+moonbit scan --mode deep        # Deep scan without conversation history
 moonbit scan --no-prompt        # Scan without interactive clean prompt
 moonbit scan --list-categories  # Show available categories
 moonbit scan --include-category "opencode Caches"
@@ -148,13 +148,13 @@ moonbit scan --exclude-category "System Logs"
 moonbit clean                   # Preview what would be deleted (dry-run)
 moonbit clean --force           # Actually delete files
 moonbit clean --mode quick      # Clean only quick scan categories
-moonbit clean --mode deep       # Clean all scanned categories
+moonbit clean --mode deep       # Preview eligible deep-scan files
 moonbit clean --include-category "Lutris Prefix Temp" --force
 moonbit clean --exclude-category "System Logs" --force
 
 # Package manager cleanup
-moonbit pkg orphans             # Remove orphaned packages
-moonbit pkg kernels             # Remove old kernels (Debian/Ubuntu)
+moonbit pkg orphans             # Preview the package manager's removal plan
+moonbit pkg kernels             # Preview older Debian/Ubuntu kernel images
 
 # Docker cleanup
 moonbit docker images           # Preview unused-image prune
@@ -182,11 +182,15 @@ moonbit daemon status           # Show daemon status
 
 ### Safety Notes
 
-`moonbit clean` only previews until you pass `--force`. Some categories need sudo, depending on what you select and your sudo policy.
+Run a fresh scan after upgrading. MoonBit skips old cache entries that lack a file ID or precise modification time. If the scan or configuration changes during review, start again. Panel clients must send the reviewed `scanned_at` timestamp for live cleanup.
 
-moonbit skips high-risk cleanup classes by default. Browser caches, model caches, and Steam shader and download caches stay out of the app cache set. Application paths cover cache, log, temp, crash-report, and old tool-output locations; session, project, storage, repository, plugin, and prefix data stay untouched.
+`moonbit clean`, `docker` cleanup, `journal vacuum` and `pkg` cleanup preview by default. Pass `--force` to apply. MoonBit rejects `--dry-run=false` on its own and `--force` together with `--dry-run`. Normal cleanup creates no backup.
 
-moonbit never follows symlinks, and it re-checks every path against your config between scan and clean. A stale or hand-edited scan cache cannot widen what gets deleted. Reported "space freed" counts bytes measured on disk at deletion, not sizes recorded during the scan.
+**Saved conversations** stay out of ordinary scans, deep scans, the TUI and scheduled cleanup. To review them, run `moonbit scan --include-category "AI Agent Old Sessions"`. Confirming deletion permanently removes eligible transcripts and resume history. The default age threshold is 30 days. If you clean later, repeat the same `--include-category` option.
+
+When you remove duplicates, MoonBit checks that a distinct copy still matches before deleting each file. It refuses to truncate or shred files with multiple hard links.
+
+On Debian and Ubuntu, `pkg kernels` considers only installed kernel images older than the running release and of the same flavour. MoonBit retains the previous release and checks for its kernel and initramfs files. It skips removal if it cannot verify a fallback.
 
 Config, cache, and backup operations reject symlinked path components, including `$HOME`, `~/.config`, `~/.cache`, and `~/.local/share`. Use a bind mount to relocate these directories. For non-elevated runs, `MOONBIT_HOME` overrides `HOME`. When `SUDO_USER` or `PKEXEC_UID` is set, moonbit resolves the invoking account's home and ignores `MOONBIT_HOME`.
 
@@ -194,12 +198,7 @@ Log cleanup targets rotated files only. moonbit will not unlink a log a daemon s
 
 ## Automated Cleaning
 
-> **Scope:** the units run as root with `HOME=/root` and their own config at
-> `/var/lib/moonbit/config/moonbit/config.toml`, so home-relative categories
-> (User Cache, Thumbnails, Trash, npm, pip, cargo) resolve under `/root` unless
-> that config names your paths. The units clean what their config lists with
-> the same reach as `sudo moonbit`: only `/usr`, `/boot` and `/etc` are
-> read-only to them. See [systemd/README.md](systemd/README.md).
+The system units run as root with `HOME=/root`. They read `/var/lib/moonbit/config/moonbit/config.toml`. Home-relative paths resolve under `/root`. MoonBit protects other users' homes even if you list those paths in the service config. See [systemd/README.md](systemd/README.md).
 
 moonbit has two automation modes. Use one at a time:
 
@@ -209,7 +208,7 @@ moonbit has two automation modes. Use one at a time:
 ### Timer Mode
 
 - **moonbit-scan.timer**: runs `moonbit scan --mode quick --no-prompt` daily at 2 AM with a 30 minute randomized delay
-- **moonbit-clean.timer**: runs a quick pre-scan and `moonbit clean --force --mode quick` weekly on Sunday at 3 AM with a 1 hour randomized delay
+- **moonbit-clean.timer** runs `moonbit clean --force --mode quick --rescan` on Sunday at 3 AM with a randomized delay of up to an hour. It holds one lock through the scan and cleanup.
 
 #### Setup Timers
 

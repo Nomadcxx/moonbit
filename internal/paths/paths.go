@@ -174,18 +174,19 @@ func OwnerID() (uid, gid int, ok bool) {
 	}
 	if name := os.Getenv("SUDO_USER"); name != "" {
 		if u, err := user.Lookup(name); err == nil {
-			return atoi(u.Uid), atoi(u.Gid), true
+			return accountIDs(u)
 		}
 	}
 	if id := os.Getenv("PKEXEC_UID"); id != "" {
 		if u, err := user.LookupId(id); err == nil {
-			return atoi(u.Uid), atoi(u.Gid), true
+			return accountIDs(u)
 		}
 	}
 	return 0, 0, false
 }
 
-func atoi(s string) int {
-	n, _ := strconv.Atoi(s)
-	return n
+func accountIDs(u *user.User) (int, int, bool) {
+	uid, e1 := strconv.Atoi(u.Uid)
+	gid, e2 := strconv.Atoi(u.Gid)
+	return uid, gid, e1 == nil && e2 == nil && uid >= 0 && gid >= 0
 }

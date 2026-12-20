@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Nomadcxx/moonbit/internal/units"
+
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -97,9 +99,8 @@ func newModel() model {
 		{name: "Build binary", description: "Building moonbit", execute: buildBinary, status: statusPending},
 		{name: "Install binary", description: "Installing to /usr/local/bin", execute: installBinary, status: statusPending},
 		{name: "Install launcher", description: "Adding moonbit to the app menu", execute: installDesktopEntry, optional: true, status: statusPending},
-		{name: "Install systemd", description: "Installing systemd units", execute: installSystemd, optional: true, status: statusPending},
-		{name: "Configure schedule", description: "Configuring cleaning schedule", execute: configureSchedule, optional: true, status: statusPending},
-		{name: "Enable service", description: "Enabling systemd timers", execute: enableService, optional: true, status: statusPending},
+		{name: "Install systemd", description: "Installing systemd units", execute: installSystemd, status: statusPending},
+		{name: "Configure schedule", description: "Configuring cleaning schedule", execute: configureSchedule, status: statusPending},
 	}
 
 	return model{
@@ -646,67 +647,16 @@ func installSystemd(m *model) error {
 func configureSchedule(m *model) error {
 	switch m.scheduleName {
 	case "manual":
-		return nil // No configuration needed for manual mode
+		return units.Apply("disable", units.Daemon, units.ScanTimer, units.CleanTimer)
 	case "daemon":
-		return nil // Daemon service file already installed, just needs enablement
-	default:
-		// For daily/weekly modes, timers will be enabled in enableService
-		return nil
-	}
-}
-
-func enableService(m *model) error {
-	switch m.scheduleName {
-	case "manual":
-		return nil
-	case "daemon":
-		return enableDaemon()
-	default:
-		return enableTimers(m.scheduleName)
-	}
-}
-
-func enableTimers(scheduleName string) error {
-	var timers []string
-	switch scheduleName {
+		return units.Apply("enable", units.Daemon)
 	case "daily":
-		timers = []string{"moonbit-scan.timer", "moonbit-clean.timer"}
+		return units.Apply("enable", units.Timers...)
 	case "weekly":
-		timers = []string{"moonbit-clean.timer"}
+		return units.Apply("enable", units.CleanTimer)
+	default:
+		return fmt.Errorf("unknown schedule %q", m.scheduleName)
 	}
-
-	for _, timer := range timers {
-		out, err := exec.Command("systemctl", "enable", "--now", timer).CombinedOutput()
-		if err != nil {
-			if msg := strings.TrimSpace(string(out)); msg != "" {
-				return fmt.Errorf("failed to enable %s: %v: %s", timer, err, msg)
-			}
-			return fmt.Errorf("failed to enable %s: %v", timer, err)
-		}
-	}
-
-	return nil
-}
-
-func enableDaemon() error {
-	// installSystemd runs earlier in the task list and has already placed the
-	// unit in /etc/systemd/system.
-	if _, err := os.Stat("/etc/systemd/system/moonbit-daemon.service"); err != nil {
-		return fmt.Errorf("daemon unit was not installed: %v", err)
-	}
-
-	cmds := [][]string{
-		{"systemctl", "daemon-reload"},
-		{"systemctl", "enable", "--now", "moonbit-daemon.service"},
-	}
-	for _, args := range cmds {
-		cmd := exec.Command(args[0], args[1:]...)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("failed to run %v: %s: %w", args, output, err)
-		}
-	}
-
-	return nil
 }
 
 // Uninstall functions

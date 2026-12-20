@@ -111,7 +111,7 @@ type Category struct {
 	Size            uint64     `toml:"size,omitempty" json:"size,omitempty"`
 	FileCount       int        `toml:"file_count,omitempty" json:"file_count,omitempty"`
 	Files           []FileInfo `toml:"files,omitempty" json:"files,omitempty"`
-	Selected        bool       `toml:"selected,omitempty" json:"selected,omitempty"`
+	Selected        bool       `toml:"selected" json:"selected,omitempty"`
 	ShredEnabled    bool       `toml:"shred,omitempty" json:"shred,omitempty"`
 	// Action selects delete (default) or truncate. Truncate is required for files
 	// a running daemon holds open -- see CleanAction.
@@ -196,24 +196,20 @@ var cliVersionStores = []struct{ dir, pointer string }{
 	{".cache/copilot/pkg/linux-arm64", ""},
 }
 
+// ponytail: skip nonnumeric release layouts until a store-specific check can identify them.
+var releaseName = regexp.MustCompile(`^v?[0-9]+([.][0-9]+)+([-+][a-zA-Z0-9._-]+)?$`)
+
 // oldCLIVersions lists releases that are neither active nor the newest. A
 // store whose pointer does not resolve into it is skipped entirely: guessing
 // the active release wrong would break the CLI.
 func oldCLIVersions(home string) []string {
-	realHome, err := filepath.EvalSymlinks(home)
-	if err != nil {
-		return nil
-	}
 	var old []string
 	var inUse []string
 	for _, store := range cliVersionStores {
-		// Resolved stores run as root at clean time; one symlinked out of
-		// home would offer whatever it points at for deletion.
-		dir, err := filepath.EvalSymlinks(filepath.Join(home, store.dir))
-		if err != nil || !paths.IsWithin(realHome, dir) {
-			continue
-		}
-		entries, err := os.ReadDir(dir)
+		// Resolving even an in-home symlink would turn its target
+		// into an authorized cleanup root.
+		dir := filepath.Join(home, store.dir)
+		entries, err := paths.ReadDir(dir)
 		if err != nil {
 			continue
 		}
@@ -226,30 +222,66 @@ func oldCLIVersions(home string) []string {
 			}
 			keep[strings.Split(rel, string(filepath.Separator))[0]] = true
 		}
-		// Without a pointer, releases are directories and the newest is
-		// active; stray files must not take its place.
+		// A directory named like a release is not sufficient evidence.
 		isRelease := func(e os.DirEntry) bool {
-			return e.Type()&os.ModeSymlink == 0 && (store.pointer != "" || e.IsDir())
+			if !releaseName.MatchString(e.Name()) || e.Type()&os.ModeSymlink != 0 {
+				return false
+			}
+			if store.pointer == ".local/bin/claude" {
+				info, err := e.Info()
+				return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+			}
+			if !e.IsDir() {
+				return false
+			}
+			markers := []string{"copilot", "index.js"}
+			switch store.pointer {
+			case ".local/bin/cursor-agent":
+				markers = []string{"cursor-agent", "index.js"}
+			case ".codex/packages/app-server-daemon/current":
+				markers = []string{"codex", "app-server-daemon"}
+			}
+			for _, marker := range markers {
+				f, err := paths.OpenFile(filepath.Join(dir, e.Name(), marker), os.O_RDONLY, 0)
+				if err == nil {
+					f.Close()
+					return true
+				}
+			}
+			return false
 		}
+		var releases []string
 		var newest string
 		var newestTime time.Time
+		ambiguous := false
 		for _, e := range entries {
 			if !isRelease(e) {
 				continue
 			}
-			if info, err := e.Info(); err == nil && info.ModTime().After(newestTime) {
-				newest, newestTime = e.Name(), info.ModTime()
+			releases = append(releases, e.Name())
+			info, err := e.Info()
+			if err != nil {
+				newest = ""
+				break
+			}
+			if info.ModTime().After(newestTime) {
+				newest, newestTime, ambiguous = e.Name(), info.ModTime(), false
+			} else if info.ModTime().Equal(newestTime) {
+				ambiguous = true
 			}
 		}
+		if newest == "" || ambiguous {
+			continue
+		}
 		keep[newest] = true
-		for _, e := range entries {
-			if keep[e.Name()] || !isRelease(e) {
+		for _, release := range releases {
+			if keep[release] {
 				continue
 			}
 			if inUse == nil {
 				inUse = processPaths()
 			}
-			p := filepath.Join(dir, e.Name())
+			p := filepath.Join(dir, release)
 			if !slices.ContainsFunc(inUse, func(u string) bool { return paths.IsWithin(p, u) }) {
 				old = append(old, p)
 			}
@@ -304,6 +336,19 @@ func AuthoritativeCategories(cfg *Config) []Category {
 		seen[name] = struct{}{}
 	}
 	return all
+}
+
+const SessionHistory = "AI Agent Old Sessions"
+
+// CleanupCategories limits both discovery and revalidation. A cached selection
+// cannot opt the user into history removal or override quick mode.
+func CleanupCategories(cfg *Config, mode string, allowHistory bool) []Category {
+	return slices.DeleteFunc(AuthoritativeCategories(cfg), func(cat Category) bool {
+		if strings.EqualFold(strings.TrimSpace(cat.Name), SessionHistory) {
+			return !allowHistory || mode == "quick"
+		}
+		return mode == "quick" && (!cat.Selected || cat.Risk != Low)
+	})
 }
 
 // coveredByConfig reports whether every path of a detected category already
@@ -426,15 +471,7 @@ func DefaultConfig() *Config {
 				Risk:         Medium,
 				Selected:     false,
 				ShredEnabled: false,
-				Filters: []string{
-					`\.\d+$`,      // logrotate: messages.1
-					`\.\d+\.gz$`,  // logrotate compressed: messages.1.gz
-					`\.gz$`,       // compressed rotations
-					`\.old$`,      // *.old
-					`\.log\.\d`,   // foo.log.1
-					`-\d{8}$`,     // dated rotations: foo-20260818
-					`-\d{8}\.gz$`, // dated + compressed
-				},
+				Filters:      rotatedLogFilters(),
 			},
 			{
 				Name:         "Recent Files",
@@ -490,12 +527,13 @@ func DefaultConfig() *Config {
 				ShredEnabled: false,
 			},
 			{
-				Name:         "Application Logs",
-				Paths:        []string{userHome + "/.local/share/xorg"},
-				Risk:         Low,
-				Selected:     true,
-				ShredEnabled: false,
-				Filters:      []string{`\.log$`, `\.old$`},
+				Name:            "Application Logs",
+				Paths:           []string{userHome + "/.local/share/xorg"},
+				Risk:            Low,
+				Selected:        true,
+				ShredEnabled:    false,
+				Filters:         []string{`\.old$`},
+				ExcludePatterns: []string{`\.log$`},
 			},
 			// Media Server Cleanup
 			{
@@ -660,11 +698,23 @@ func load(path string, createMissing bool) (*Config, error) {
 		return nil, fmt.Errorf("config path is not a regular file: %s", path)
 	}
 
-	// Load config file
-	if _, err := toml.NewDecoder(file).Decode(cfg); err != nil {
+	// TOML reuses existing slice entries by index. Never seed a supplied
+	// category with another category's paths, risk or selection.
+	defaults := cfg.Categories
+	cfg.Categories = nil
+	meta, err := toml.NewDecoder(file).Decode(cfg)
+	if err != nil {
 		return nil, fmt.Errorf("failed to decode config: %w", err)
 	}
-	cfg.Normalize()
+	if keys := meta.Undecoded(); len(keys) > 0 {
+		return nil, fmt.Errorf("unknown config key %q", keys[0])
+	}
+	if cfg.Categories == nil && !meta.IsDefined("categories") {
+		cfg.Categories = defaults
+	}
+	if len(cfg.Categories) > 0 {
+		cfg.Normalize()
+	}
 	// Invalid rules must fail closed; defaults could widen cleanup selections.
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
@@ -673,11 +723,24 @@ func load(path string, createMissing bool) (*Config, error) {
 	return cfg, nil
 }
 
+func rotatedLogFilters() []string {
+	return []string{
+		`\.\d+$`,      // logrotate: messages.1
+		`\.\d+\.gz$`,  // logrotate compressed: messages.1.gz
+		`\.gz$`,       // compressed rotations
+		`\.old$`,      // *.old
+		`\.log\.\d+$`, // foo.log.1
+		`-\d{8}$`,     // dated rotations: foo-20260818
+		`-\d{8}\.gz$`, // dated + compressed
+	}
+}
+
 func (cfg *Config) Normalize() {
 	deprecatedDefaults := map[string]bool{
 		"Browser Cache (Safe)": true,
 		"WebKit Cache":         true,
 		"Flatpak Cache":        true,
+		"Systemd Journal":      true,
 	}
 
 	normalized := make([]Category, 0, len(cfg.Categories))
@@ -685,6 +748,21 @@ func (cfg *Config) Normalize() {
 	for _, category := range cfg.Categories {
 		if deprecatedDefaults[category.Name] {
 			continue
+		}
+		if category.Name == "System Logs" {
+			category.Risk = max(Medium, category.Risk)
+			category.Selected = false
+			if slices.Equal(category.Filters, []string{`\.(log|old|backup)$`, `^syslog`, `^messages`, `^daemon\.log`}) {
+				category.Filters = rotatedLogFilters()
+			}
+		}
+		// The original Docker rule predates the action field.
+		if category.Name == "Docker Container Logs" && slices.Equal(category.Paths, []string{"/var/lib/docker/containers"}) &&
+			slices.Equal(category.Filters, []string{`\.log$`}) {
+			category.Action = ActionTruncate
+		}
+		if category.Name == "Application Logs" {
+			category.ExcludePatterns = mergeStrings(category.ExcludePatterns, []string{`\.log$`})
 		}
 		if category.Name == "User Cache" {
 			category.ExcludePatterns = mergeStrings(category.ExcludePatterns, protectedCachePatterns())
@@ -730,13 +808,6 @@ func mergeStrings(existing, additions []string) []string {
 
 // Save saves configuration to file
 func Save(cfg *Config, path string) error {
-	// Create directory if it doesn't exist
-	if dir := filepath.Dir(path); dir != "." {
-		if err := paths.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("failed to create config directory: %w", err)
-		}
-	}
-
 	perm := os.FileMode(0644)
 	if existing, err := paths.OpenFile(path, os.O_WRONLY, 0); err == nil {
 		info, statErr := existing.Stat()
@@ -752,18 +823,13 @@ func Save(cfg *Config, path string) error {
 		return fmt.Errorf("failed to inspect config file: %w", err)
 	}
 
-	if err := paths.AtomicWriteFile(path, perm, func(file *os.File) error {
+	if err := paths.AtomicWriteUserFile(path, 0755, perm, func(file *os.File) error {
 		if err := toml.NewEncoder(file).Encode(cfg); err != nil {
 			return fmt.Errorf("failed to encode config: %w", err)
 		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
-	}
-
-	if uid, gid, ok := paths.OwnerID(); ok {
-		_ = os.Chown(filepath.Dir(path), uid, gid)
-		_ = os.Chown(path, uid, gid)
 	}
 
 	return nil
@@ -828,4 +894,37 @@ func (cfg *Config) Validate() error {
 	}
 
 	return nil
+}
+
+// CompileIgnoreFilter matches literal ignored components in a path.
+func CompileIgnoreFilter(patterns []string) *regexp.Regexp {
+	cleaned := make([]string, 0, len(patterns))
+	for _, pattern := range patterns {
+		if pattern != "" {
+			cleaned = append(cleaned, regexp.QuoteMeta(pattern))
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	// Literal path components, not unanchored regex substrings. Default
+	// ".git" otherwise matches /git in ~/.cargo/git/db and any char+git.
+	return regexp.MustCompile(`(?:^|/)(?:` + strings.Join(cleaned, "|") + `)(?:/|$)`)
+}
+
+// ExcludedPath checks the file and every directory a scan would prune.
+func ExcludedPath(path string, excludes []*regexp.Regexp) bool {
+	for len(excludes) > 0 {
+		for _, re := range excludes {
+			if re.MatchString(filepath.ToSlash(path)) {
+				return true
+			}
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			break
+		}
+		path = parent
+	}
+	return false
 }
