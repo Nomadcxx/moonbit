@@ -12,7 +12,7 @@ optdepends=(
 )
 makedepends=('go>=1.24')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Nomadcxx/${pkgname}/archive/v${pkgver}.tar.gz")
-sha256sums=('d62802e31a7e8e3a06fc23959c6e5a536de8f27cc225b257d3a270215f295990')
+sha256sums=('b42ab08218d3f315cb7a06514d8b0cddcc8d85028cb2c3d20f1630e35469e950')
 install=${pkgname}.install
 
 build() {
