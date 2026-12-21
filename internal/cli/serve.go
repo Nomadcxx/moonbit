@@ -93,31 +93,43 @@ func (s *panelServer) Close() error { return s.ln.Close() }
 
 // Serve accepts connections until the listener is closed.
 func (s *panelServer) Serve() {
+	clients := make(chan struct{}, 16)
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			return // listener closed (daemon shutdown)
 		}
-		go handlePanelConn(conn)
+		select {
+		case clients <- struct{}{}:
+			go func() { defer func() { <-clients }(); handlePanelConn(conn) }()
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
 // handlePanelConn serves one read-only socket request, then closes.
 func handlePanelConn(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
 	servePanel(conn, conn, false)
 }
 
 // servePanel answers exactly one request read from r. privileged is true only
 // for `moonbit panel`, which runs as root through sudo.
 func servePanel(r io.Reader, w io.Writer, privileged bool) {
-	br := bufio.NewReader(r)
-	line, err := br.ReadString('\n')
+	br := bufio.NewReaderSize(r, 64<<10)
+	line, err := br.ReadSlice('\n')
 	if err != nil {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			writePanelEvent(w, "error", map[string]any{"msg": "request too large"})
+		}
 		return
 	}
 	var req panelRequest
-	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &req); err != nil {
+	if err := json.Unmarshal(line, &req); err != nil {
 		writePanelEvent(w, "error", map[string]any{"msg": "invalid request: " + err.Error()})
 		return
 	}
@@ -294,7 +306,9 @@ func panelAudit(op string, args []string, err error) {
 	entry := audit.LogEntry{Timestamp: time.Now(), Operation: op, Args: args, Result: "success"}
 	if err != nil {
 		entry.Result = "failed"
-		entry.Error = err
+		if op != "panel_clean" {
+			entry.Error = err
+		}
 	}
 	logger.Log(entry)
 }
@@ -310,17 +324,11 @@ func panelStatus() map[string]any {
 		st["files_cleaned"] = s.FilesCleaned
 		st["space_freed"] = s.SpaceFreed
 	}
-	if mgr, err := session.NewManager(); err == nil && mgr.Exists() {
-		if cache, err := mgr.Load(); err == nil {
-			c := map[string]any{
-				"files":      cache.TotalFiles,
-				"bytes":      cache.TotalSize,
-				"scanned_at": cache.ScannedAt,
-			}
-			if cache.ScanResults != nil {
-				c["categories"] = categoryRollup(cache.ScanResults.Files)
-			}
-			st["cache"] = c
+	if mgr, err := session.NewManager(); err == nil {
+		if summary, err := mgr.LoadSummary(); err == nil {
+			st["cache"] = map[string]any{"files": summary.TotalFiles, "bytes": summary.TotalSize, "scanned_at": summary.ScannedAt, "categories": summary.Categories}
+		} else if mgr.Exists() {
+			st["cache_error"] = "Scan summary unavailable. Run a new scan."
 		}
 	}
 	return st

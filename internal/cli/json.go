@@ -47,14 +47,19 @@ func resetJSON() {
 // terminal event: done | clean_done | cancelled | error.
 func emitTerminal(err error) int {
 	if jsonCtx.Err() != nil || errors.Is(err, context.Canceled) {
-		jsonEmit.emit("cancelled", nil)
+		jsonEmit.emit("cancelled", jsonEmit.failureFields)
 		return 0
 	}
 	msg := "unknown error"
 	if err != nil {
 		msg = err.Error()
 	}
-	jsonEmit.emit("error", map[string]any{"msg": msg})
+	fields := jsonEmit.failureFields
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["msg"] = msg
+	jsonEmit.emit("error", fields)
 	return 1
 }
 
@@ -62,7 +67,10 @@ func emitTerminal(err error) int {
 func jsonTerminal(err error) { os.Exit(emitTerminal(err)) }
 
 // emitter writes newline-delimited JSON events to a writer.
-type emitter struct{ enc *json.Encoder }
+type emitter struct {
+	enc           *json.Encoder
+	failureFields map[string]any
+}
 
 func newEmitter() *emitter { return newEmitterTo(os.Stdout) }
 

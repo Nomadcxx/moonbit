@@ -31,7 +31,7 @@ func TestNewCleaner(t *testing.T) {
 	assert.NotNil(t, c)
 	assert.Equal(t, cfg, c.cfg)
 	assert.NotNil(t, c.safetyConfig)
-	assert.False(t, c.backupEnabled) // Disabled for performance
+	assert.False(t, c.BackupEnabled) // Disabled for performance
 	assert.True(t, c.safetyConfig.SafeMode)
 }
 
@@ -88,7 +88,7 @@ func TestPerformSafetyChecks(t *testing.T) {
 			Risk: config.Low,
 		}
 
-		err := c.performSafetyChecks(category, false)
+		err := c.performSafetyChecks(t.Context(), category, false)
 		assert.NoError(t, err)
 	})
 
@@ -102,7 +102,7 @@ func TestPerformSafetyChecks(t *testing.T) {
 			Risk: config.High,
 		}
 
-		err := c.performSafetyChecks(category, false)
+		err := c.performSafetyChecks(t.Context(), category, false)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "high-risk")
 	})
@@ -117,7 +117,7 @@ func TestPerformSafetyChecks(t *testing.T) {
 			Risk: config.Low,
 		}
 
-		err := c.performSafetyChecks(category, false)
+		err := c.performSafetyChecks(t.Context(), category, false)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "protected")
 	})
@@ -132,7 +132,7 @@ func TestPerformSafetyChecks(t *testing.T) {
 			Risk: config.Low,
 		}
 
-		err := c.performSafetyChecks(category, false)
+		err := c.performSafetyChecks(t.Context(), category, false)
 		assert.Error(t, err)
 		if err != nil {
 			assert.Contains(t, err.Error(), "exceeds maximum")
@@ -149,7 +149,7 @@ func TestPerformSafetyChecks(t *testing.T) {
 			Risk: config.High,
 		}
 
-		err := c.performSafetyChecks(category, true)
+		err := c.performSafetyChecks(t.Context(), category, true)
 		// Dry run still checks size and protected paths but not risk
 		assert.NoError(t, err)
 	})
@@ -418,7 +418,7 @@ func TestCreateBackup(t *testing.T) {
 	c := NewCleaner(cfg)
 
 	// Enable backup for testing
-	c.backupEnabled = true
+	c.BackupEnabled = true
 
 	tempDir := t.TempDir()
 	testFile1 := filepath.Join(tempDir, "test1.txt")
@@ -445,7 +445,8 @@ func TestCreateBackup(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(backupDir, 0755))
 
-	backupPath := c.createBackup(category)
+	backupPath, err := c.createBackup(t.Context(), category)
+	require.NoError(t, err)
 	assert.NotEmpty(t, backupPath)
 	assert.Contains(t, backupPath, "Test_Category")
 	assert.Contains(t, backupPath, ".backup")
@@ -477,8 +478,8 @@ func TestCreateBackup(t *testing.T) {
 }
 
 func TestCleanCategoryAbortsWhenBackupFileFails(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	f := newRestoreTestFixture(t)
+	base := f.allowedDir
 
 	firstPath := filepath.Join(base, "first.txt")
 	secondTarget := filepath.Join(base, "second-target.txt")
@@ -488,21 +489,31 @@ func TestCleanCategoryAbortsWhenBackupFileFails(t *testing.T) {
 	require.NoError(t, os.WriteFile(secondTarget, []byte("target"), 0600))
 	require.NoError(t, os.Symlink(secondTarget, secondPath))
 
-	c := NewCleaner(config.DefaultConfig())
-	c.backupEnabled = true
+	cfg, err := config.LoadReadOnly("")
+	require.NoError(t, err)
+	c := NewCleaner(cfg)
+	defer c.Close()
+	c.BackupEnabled = true
 	category := &config.Category{
 		Name: "Backup failure",
 		Files: []config.FileInfo{
-			{Path: firstPath, Size: uint64(len(firstContent))},
-			{Path: secondPath, Size: uint64(len("target"))},
+			{Path: firstPath, Size: uint64(len(firstContent)), CategoryName: "Test Cache"},
+			{Path: secondPath, Size: uint64(len("target")), CategoryName: "Test Cache"},
 		},
 		Risk: config.Low,
 	}
 
 	progress := make(chan CleanMsg, 8)
-	err := c.CleanCategory(context.Background(), category, false, progress)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "backup creation failed")
+	require.NoError(t, c.Preflight(t.Context(), category))
+	err = c.CleanCategory(t.Context(), category, false, progress)
+	require.ErrorContains(t, err, "backup creation failed")
+	require.ErrorIs(t, err, syscall.ELOOP)
+	backups, err := ListBackups()
+	require.NoError(t, err)
+	require.Empty(t, backups)
+	blobs, err := filepath.Glob(filepath.Join(filepath.Dir(f.backupPath), "*.backup.files", "*"))
+	require.NoError(t, err)
+	require.Empty(t, blobs)
 
 	got, readErr := os.ReadFile(firstPath)
 	require.NoError(t, readErr)
@@ -564,7 +575,7 @@ func TestBackupFile(t *testing.T) {
 	os.WriteFile(srcFile, content, 0644)
 	os.MkdirAll(backupDir, 0755)
 
-	_, err := c.backupFile(srcFile, backupDir)
+	_, err := c.backupFile(config.FileInfo{Path: srcFile}, backupDir)
 	assert.NoError(t, err)
 
 	// Verify backup file exists (hashed name)
@@ -593,7 +604,7 @@ func TestBackupFileRejectsFIFODestination(t *testing.T) {
 	defer reader.Close()
 
 	c := &Cleaner{}
-	_, err = c.backupFile(srcPath, backupDir)
+	_, err = c.backupFile(config.FileInfo{Path: srcPath}, backupDir)
 	require.Error(t, err)
 	buf := make([]byte, 4096)
 	if n, _ := reader.Read(buf); n != 0 {
@@ -637,7 +648,7 @@ func TestRestoreBackupDoesNotCreateDefaultConfig(t *testing.T) {
 	configPath, err := paths.ConfigFile()
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(configPath))
-	require.NoError(t, RestoreBackup(f.backupPath))
+	require.NoError(t, RestoreBackup(f.backupPath, false))
 	assert.NoFileExists(t, configPath)
 }
 
@@ -648,7 +659,7 @@ func TestRestoreBackup(t *testing.T) {
 	f.writeBackup(t, testFile, content)
 
 	// Restore backup
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 	assert.NoError(t, err)
 
 	// Verify file was restored
@@ -675,11 +686,16 @@ func TestRestoreCreatedBackupRestoresOriginalModeAndOwnership(t *testing.T) {
 		Files: []config.FileInfo{{Path: target, Size: uint64(len(content)), CategoryName: "Test Cache"}},
 		Size:  uint64(len(content)),
 	}
-	backupPath := (&Cleaner{}).createBackup(category)
+	backupPath, err := (&Cleaner{}).createBackup(t.Context(), category)
+	require.NoError(t, err)
 	require.NotEmpty(t, backupPath)
 	require.NoError(t, os.WriteFile(target, []byte("new content"), 0600))
 	require.NoError(t, os.Chmod(target, 0644))
-	require.NoError(t, RestoreBackup(backupPath))
+	require.ErrorContains(t, RestoreBackup(backupPath, false), "destination exists")
+	unchanged, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "new content", string(unchanged))
+	require.NoError(t, RestoreBackup(backupPath, true))
 
 	restoredContent, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -718,7 +734,8 @@ func TestRestoreBackupRejectsCorruptedBlob(t *testing.T) {
 				Files: []config.FileInfo{{Path: target, Size: uint64(len(content)), CategoryName: "Test Cache"}},
 				Size:  uint64(len(content)),
 			}
-			backupPath := (&Cleaner{}).createBackup(category)
+			backupPath, err := (&Cleaner{}).createBackup(t.Context(), category)
+			require.NoError(t, err)
 			require.NotEmpty(t, backupPath)
 			require.NoError(t, os.Remove(target))
 
@@ -729,7 +746,7 @@ func TestRestoreBackupRejectsCorruptedBlob(t *testing.T) {
 			require.NotEmpty(t, blob)
 			require.NoError(t, os.WriteFile(blobPath, mutation.edit(blob), 0600))
 
-			err = RestoreBackup(backupPath)
+			err = RestoreBackup(backupPath, false)
 			require.Error(t, err)
 			assert.NoFileExists(t, target, "damaged backup data must not be installed")
 		})
@@ -771,7 +788,7 @@ func TestRestoreBackupReturnsErrorForMissingBackupFile(t *testing.T) {
 	blobPath := filepath.Join(f.backupPath+".files", fmt.Sprintf("%x", hash)[:16])
 	require.NoError(t, os.Remove(blobPath))
 
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "restore incomplete")
@@ -849,7 +866,7 @@ func TestRestoreBackupRejectsTraversalBackupPath(t *testing.T) {
 	require.NoError(t, os.Rename(f.backupPath+".json", traversalPath+".json"))
 	require.NoError(t, os.Rename(f.backupPath+".files", traversalPath+".files"))
 
-	err := RestoreBackup(traversalPath)
+	err := RestoreBackup(traversalPath, false)
 	require.Error(t, err)
 	assert.NoFileExists(t, target)
 }
@@ -860,7 +877,7 @@ func TestRestoreBackupRejectsManifestPathOutsideCategory(t *testing.T) {
 	f.writeBackup(t, target, []byte("attacker data"))
 	require.NoError(t, os.WriteFile(target, []byte("precious"), 0600))
 
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -883,7 +900,7 @@ func TestRestoreBackupRejectsUserConfiguredSystemRoot(t *testing.T) {
 	})
 	require.NoError(t, config.Save(cfg, configPath))
 
-	err = RestoreBackup(f.backupPath)
+	err = RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -979,7 +996,7 @@ func TestRestoreBackupRejectsInvalidCategoryRegex(t *testing.T) {
 			rule.apply(category)
 			require.NoError(t, config.Save(cfg, configPath))
 
-			err = RestoreBackup(f.backupPath)
+			err = RestoreBackup(f.backupPath, false)
 			require.Error(t, err)
 			assert.NoFileExists(t, target)
 		})
@@ -996,7 +1013,7 @@ func TestRestoreBackupRejectsProtectedPathEvenWhenCategoryAllowsIt(t *testing.T)
 	require.NoError(t, config.Save(cfg, configPath))
 	f.writeBackupForCategory(t, "System Test", "/etc", []byte("payload"))
 
-	err = RestoreBackup(f.backupPath)
+	err = RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "protected")
 }
@@ -1012,7 +1029,7 @@ func TestRestoreBackupRejectsSymlinkedBlob(t *testing.T) {
 	require.NoError(t, os.Remove(blobPath))
 	require.NoError(t, os.Symlink(source, blobPath))
 
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	assert.NoFileExists(t, target)
 }
@@ -1029,7 +1046,7 @@ func TestRestoreBackupRejectsSymlinkedMetadata(t *testing.T) {
 	require.NoError(t, os.Remove(metadataPath))
 	require.NoError(t, os.Symlink(externalMetadata, metadataPath))
 
-	err = RestoreBackup(f.backupPath)
+	err = RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	assert.NoFileExists(t, target)
 }
@@ -1042,7 +1059,7 @@ func TestRestoreBackupRejectsSymlinkDestination(t *testing.T) {
 	require.NoError(t, os.WriteFile(outside, []byte("precious"), 0600))
 	require.NoError(t, os.Symlink(outside, target))
 
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	data, err := os.ReadFile(outside)
 	require.NoError(t, err)
@@ -1055,7 +1072,7 @@ func TestRestoreBackupRejectsSymlinkedDestinationParent(t *testing.T) {
 	f.writeBackup(t, target, []byte("payload"))
 	require.NoError(t, os.Symlink(f.outsideDir, filepath.Join(f.allowedDir, "nested")))
 
-	err := RestoreBackup(f.backupPath)
+	err := RestoreBackup(f.backupPath, false)
 	require.Error(t, err)
 	assert.NoFileExists(t, filepath.Join(f.outsideDir, "restored.txt"))
 }
@@ -1072,10 +1089,11 @@ func TestCreateBackupRejectsSymlinkedDataDirectory(t *testing.T) {
 	require.NoError(t, os.WriteFile(source, []byte("secret"), 0600))
 
 	c := &Cleaner{}
-	backupPath := c.createBackup(&config.Category{
+	backupPath, err := c.createBackup(t.Context(), &config.Category{
 		Name:  "Test",
 		Files: []config.FileInfo{{Path: source}},
 	})
+	require.Error(t, err)
 	assert.Empty(t, backupPath)
 	entries, err := os.ReadDir(outside)
 	require.NoError(t, err)
@@ -1092,9 +1110,66 @@ func TestBackupFileRejectsSymlinkedSource(t *testing.T) {
 	require.NoError(t, os.Symlink(outside, source))
 
 	c := &Cleaner{}
-	_, err := c.backupFile(source, backupDir)
+	_, err := c.backupFile(config.FileInfo{Path: source}, backupDir)
 	require.Error(t, err)
 	entries, err := os.ReadDir(backupDir)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestServicePreflightProtectsOtherHomesWithoutCreatingLog(t *testing.T) {
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("PKEXEC_UID", "")
+	t.Setenv("MOONBIT_HOME", "")
+	t.Setenv("HOME", "/root")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	c := NewCleaner(config.DefaultConfig())
+	cat := &config.Category{Files: []config.FileInfo{{Path: "/home/another/.cache/data"}}}
+	require.Error(t, c.Preflight(t.Context(), cat))
+	logPath, err := paths.DataDir("logs", "audit.log")
+	require.NoError(t, err)
+	require.NoFileExists(t, logPath)
+}
+
+func TestCancellationAuditsPartialCleanupWithoutPaths(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	c := NewCleaner(&config.Config{})
+	defer c.Close()
+	c.ScannedAt = time.Now()
+	c.Skipped = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cat := &config.Category{Name: "aggregate"}
+	for i := range 5 {
+		path := filepath.Join(root, fmt.Sprintf("sensitive-%d", i))
+		require.NoError(t, os.WriteFile(path, []byte("data"), 0600))
+		cat.Files = append(cat.Files, config.FileInfo{Path: path, CategoryName: "Cache"})
+	}
+	cat.Files[0].CategoryName = "Logs"
+	cat.Files[0].CategoryAction = config.ActionTruncate
+	ch := make(chan CleanMsg)
+	go c.CleanCategory(ctx, cat, false, ch)
+	var final CleanMsg
+	for msg := range ch {
+		if msg.Progress != nil && msg.Progress.FilesProcessed == 2 {
+			cancel()
+		}
+		if msg.Complete != nil {
+			final = msg
+		}
+	}
+	require.ErrorIs(t, final.Error, context.Canceled)
+	require.Equal(t, 1, final.Complete.FilesTruncated)
+	require.Positive(t, final.Complete.FilesDeleted)
+	require.Equal(t, 5-final.Complete.FilesDeleted, final.Complete.Skipped)
+	require.FileExists(t, cat.Files[4].Path)
+	logPath, err := paths.DataDir("logs", "audit.log")
+	require.NoError(t, err)
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	for _, want := range []string{"cancelled", c.ScannedAt.Format(time.RFC3339Nano), "truncated=1", "skipped=", "logical_bytes=", "Logs", "Cache"} {
+		require.Contains(t, string(data), want)
+	}
+	require.NotContains(t, string(data), "sensitive")
 }

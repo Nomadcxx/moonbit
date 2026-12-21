@@ -27,7 +27,7 @@
 - **Duplicate Finder**: Locate duplicate files with configurable minimum sizes
 - **Automated Maintenance**: Systemd timer mode and daemon mode
 - **Safety Controls**: Dry-runs by default, category filtering, and explicit force mode for deletion
-- **Desktop Launcher**: Appears in the app menu, with a graphical password prompt
+- **Desktop launcher** opens a terminal for the `sudo` password prompt.
 
 ## Installation
 
@@ -74,7 +74,7 @@ sudo install -Dm755 moonbit-linux-amd64 /usr/local/bin/moonbit
 curl -sSL https://raw.githubusercontent.com/Nomadcxx/moonbit/main/install.sh | sudo bash
 ```
 
-**Requires:** `go` 1.24+, `git`, `make`. Installs `/usr/local/bin/moonbit`.
+The source installer needs Go 1.24+, Git, Make, systemd and `sudo`. It installs `/usr/local/bin/moonbit` and puts the launcher and icon under `/usr/local/share`. It leaves package assets in `/usr/share` alone.
 
 ### Nix / NixOS
 
@@ -94,7 +94,7 @@ The derivation installs the systemd units under `$out/lib/systemd/system` with
 
 ### Manual Build
 
-**Requirements:** Go 1.24+, `make`
+To run the installer, install Go 1.24+, Make, systemd and `sudo`.
 
 ```bash
 git clone https://github.com/Nomadcxx/moonbit.git
@@ -128,7 +128,9 @@ The TUI offers two scan modes.
 - **Quick Scan** includes only categories marked `selected = true` with Low risk.
 - **Deep Scan** - Comprehensive scan including logs, system caches, deep-only app caches, and old coding-harness CLI versions
 
-On Select Categories, **Shift+X** opens a popup of files the highlighted category would clean. Esc or Shift+X closes it.
+Use **Page Up**, **Page Down**, **Home** and **End** in Results and Select Categories. Press **Shift+X** to inspect the highlighted category's files. Esc or Shift+X closes the preview.
+
+During a scan or cleanup, press **Esc**, **Q** or **Ctrl+C** to cancel. Wait for the current file operation to finish. Cancellation leaves completed changes in place and keeps the scan available for review.
 
 When you enable the daemon or timers, MoonBit disables the other schedule. Choosing Manual in the installer stops and disables both.
 
@@ -147,7 +149,7 @@ moonbit scan --exclude-category "System Logs"
 # Cleaning
 moonbit clean                   # Preview what would be deleted (dry-run)
 moonbit clean --force           # Actually delete files
-moonbit clean --mode quick      # Clean only quick scan categories
+moonbit clean --mode quick      # Preview only quick scan categories
 moonbit clean --mode deep       # Preview eligible deep-scan files
 moonbit clean --include-category "Lutris Prefix Temp" --force
 moonbit clean --exclude-category "System Logs" --force
@@ -171,8 +173,10 @@ moonbit duplicates find                    # Find duplicate files
 moonbit duplicates find --min-size 10240   # Only files >= 10KB
 
 # Backups
-moonbit backup list             # List available backups
-moonbit backup restore <name>   # Restore a backup
+moonbit clean --backup             # Preview cleanup and check restore rules
+moonbit clean --backup --force     # Back up the verified files before cleaning
+sudo moonbit backup list           # Find the backup name
+sudo moonbit backup restore NAME   # Restore missing files
 
 # Daemon
 moonbit daemon                  # Run continuous maintenance loop
@@ -180,11 +184,46 @@ moonbit daemon --scan 1h --clean 24h
 moonbit daemon status           # Show daemon status
 ```
 
+### Recovery and cleanup records
+
+Use `clean --backup --force` when you need a recovery copy. Allow enough space for the selected files. MoonBit checks restore rules before copying and stops before cleanup if any backup fails. Backups keep file contents, permissions, ownership and category names. You cannot combine backup with shredding. Privileged restore accepts built-in targets and custom categories under your home. Keep those rules available until you finish restoring.
+
+Run `sudo moonbit backup restore NAME` with the name from `sudo moonbit backup list`. MoonBit checks each file against current rules and verifies its checksum. Existing destinations count as conflicts, including logs left empty by truncation. To replace conflicting files throughout the backup, stop any writers and add `--overwrite`. MoonBit still protects installed CLI releases it can no longer identify as obsolete. Check the output for files that failed to restore.
+
+For live cleanup, check `logs/audit.log` under the data directory. Each entry records the scan timestamp, category totals, deletions, truncations, failures, skipped entries and cancellation status. The byte count measures the logical length of affected files. Sparse files, open descriptors, hard links and backup copies affect the disk space you recover. The JSON fields `freed` and `space_freed` use the same measure.
+
+### Configuration
+
+| State | Interactive default | System service |
+| --- | --- | --- |
+| Rules | `~/.config/moonbit/config.toml` | `/var/lib/moonbit/config/moonbit/config.toml` |
+| Scan | `~/.cache/moonbit/scan_results.json` | `/var/cache/moonbit/scan_results.json` |
+| Data | `~/.local/share/moonbit` | `/var/lib/moonbit` |
+
+The interactive paths follow `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_DATA_HOME` when set. Look for `scan_summary.json` beside the scan and `backups/` under the data directory. Run `moonbit scan --list-categories` to inspect the effective rules.
+
+- Set `risk` to `0` for Low, `1` for Medium or `2` for High. Quick mode requires Low risk and `selected = true`. Deep mode includes unselected categories. The safety check blocks cleanup of High risk selections.
+- Use absolute paths or filesystem globs in `paths`. Set `min_age_days` to retain files modified within that many 24-hour periods. Zero disables the age check. `action = "truncate"` empties files in place. Omitting `action` selects deletion.
+- `[scan].ignore_patterns` matches literal path components such as `.git`. Category `filters` match a filename or full path using Go regular expressions. `exclude_patterns` can exclude a file or prune an entire directory. Ignored directories such as `node_modules` can leave part of an old CLI release tree behind.
+- When you supply a nonempty category list, MoonBit adds missing built-in app categories in memory and updates legacy log rules. Quick mode skips the unrestricted System Temp, Plex Transcode and Jellyfin Transcode defaults, including older configs. Check for active jobs before selecting those categories in Deep mode.
+- A scan counts overlapping files once under the first matching category. Resolve conflicting actions before cleaning. The deprecated `max_depth` and `worker_count` settings have no effect on traversal. `enable_all` and `dry_run_default` do not change scan selection or authorize cleanup.
+
+### Package manager support
+
+| Manager | `pkg orphans` preview | `pkg orphans --force` | `pkg kernels` |
+| --- | --- | --- | --- |
+| Pacman | Yes | Yes | Unsupported |
+| APT | Yes | Yes | Preview and apply with `--force` |
+| DNF | Yes | Yes | Unsupported |
+| Zypper | Yes | Unsupported | Unsupported |
+
+Run package removal with `sudo`. Cache cleanup for Yay and Paru uses scan categories.
+
 ### Safety Notes
 
 Run a fresh scan after upgrading. MoonBit skips old cache entries that lack a file ID or precise modification time. If the scan or configuration changes during review, start again. Panel clients must send the reviewed `scanned_at` timestamp for live cleanup.
 
-`moonbit clean`, `docker` cleanup, `journal vacuum` and `pkg` cleanup preview by default. Pass `--force` to apply. MoonBit rejects `--dry-run=false` on its own and `--force` together with `--dry-run`. Normal cleanup creates no backup.
+`moonbit clean`, `docker` cleanup, `journal vacuum` and `pkg` cleanup preview by default. Pass `--force` to apply. MoonBit rejects `--dry-run=false` on its own and `--force` together with `--dry-run`. Only `clean --backup --force` creates a backup.
 
 **Saved conversations** stay out of ordinary scans, deep scans, the TUI and scheduled cleanup. To review them, run `moonbit scan --include-category "AI Agent Old Sessions"`. Confirming deletion permanently removes eligible transcripts and resume history. The default age threshold is 30 days. If you clean later, repeat the same `--include-category` option.
 
@@ -198,7 +237,7 @@ Log cleanup targets rotated files only. moonbit will not unlink a log a daemon s
 
 ## Automated Cleaning
 
-The system units run as root with `HOME=/root`. They read `/var/lib/moonbit/config/moonbit/config.toml`. Home-relative paths resolve under `/root`. MoonBit protects other users' homes even if you list those paths in the service config. See [systemd/README.md](systemd/README.md).
+The system units run as root with `HOME=/root`. They read `/var/lib/moonbit/config/moonbit/config.toml`. Home-relative paths resolve under `/root`. A protected path in another user’s home can block the entire cleanup. Preview with the same service account and environment. See [systemd/README.md](systemd/README.md).
 
 moonbit has two automation modes. Use one at a time:
 
@@ -272,6 +311,7 @@ journalctl -u moonbit-daemon.service -f
 ## Development
 
 ```bash
+make build-all # Build static Linux amd64 and arm64 binaries
 make build    # Build binary
 make test     # Run tests
 make installer # Build installer

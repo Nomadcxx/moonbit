@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -342,4 +343,38 @@ func TestManager_SaveWritesASummaryAndClearRemovesIt(t *testing.T) {
 	require.NoError(t, manager.Clear())
 	_, err = os.Stat(summaryPath)
 	assert.True(t, os.IsNotExist(err), "Clear left the summary behind")
+}
+
+func TestStatusRequiresBoundedMatchingSummary(t *testing.T) {
+	dir := t.TempDir()
+	m := Manager{cachePath: filepath.Join(dir, "scan_results.json")}
+	cache := &config.SessionCache{ScannedAt: time.Now(), TotalFiles: 1, TotalSize: 7, ScanResults: &config.Category{Files: []config.FileInfo{{CategoryName: "Test", Size: 7}}}}
+	require.NoError(t, m.Save(cache))
+	path := filepath.Join(dir, summaryName)
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	// A sparse tail makes accidental full decoding fail.
+	require.NoError(t, os.Truncate(m.Path(), 64<<20))
+	summary, err := m.LoadSummary()
+	require.NoError(t, err)
+	require.Equal(t, []CategorySummary{{Name: "Test", Files: 1, Bytes: 7}}, summary.Categories)
+	cache.ScannedAt = cache.ScannedAt.Add(time.Second)
+	require.NoError(t, m.Save(cache))
+	require.NoError(t, os.WriteFile(path, saved, 0600))
+	_, err = m.LoadSummary()
+	require.ErrorContains(t, err, "does not match")
+	require.NoError(t, os.Truncate(path, maxSummarySize+1))
+	_, err = m.LoadSummary()
+	require.ErrorContains(t, err, "too large")
+	require.NoError(t, os.Remove(path))
+	_, err = m.LoadSummary()
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.Symlink(m.Path(), path))
+	_, err = m.LoadSummary()
+	require.Error(t, err)
+	cache.ScanResults.Files[0].CategoryName = strings.Repeat("x", maxSummarySize)
+	require.ErrorContains(t, m.Save(cache), "summary too large")
+	previous, err := m.Load()
+	require.NoError(t, err)
+	require.Equal(t, "Test", previous.ScanResults.Files[0].CategoryName)
 }

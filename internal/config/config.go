@@ -119,6 +119,11 @@ type Category struct {
 	MinAgeDays int         `toml:"min_age_days,omitempty" json:"min_age_days,omitempty"` // Only clean files older than this many days
 }
 
+// ConflictsWith reports whether two matches disagree on how to clean a file.
+func (c *Category) ConflictsWith(other *Category) bool {
+	return c.Action != other.Action || c.ShredEnabled != other.ShredEnabled || (c.Risk == High) != (other.Risk == High)
+}
+
 // Config represents the main configuration
 type Config struct {
 	Scan struct {
@@ -137,10 +142,11 @@ type Config struct {
 
 // SessionCache stores scan results for the current session
 type SessionCache struct {
+	// Keep the generation first so status can verify a summary with a bounded read.
+	ScannedAt   time.Time `json:"scanned_at"`
 	ScanResults *Category `json:"scan_results"`
 	TotalSize   uint64    `json:"total_size"`
 	TotalFiles  int       `json:"total_files"`
-	ScannedAt   time.Time `json:"scanned_at"`
 }
 
 // getRealUserHome returns the actual user's home directory, even when running as root
@@ -176,7 +182,7 @@ func DynamicCategories() []Category {
 
 	if old := oldCLIVersions(home); len(old) > 0 {
 		categories = append(categories, Category{
-			Name:  "Old AI CLI Versions",
+			Name:  OldCLIVersions,
 			Paths: old,
 			Risk:  Medium,
 		})
@@ -198,6 +204,23 @@ var cliVersionStores = []struct{ dir, pointer string }{
 
 // ponytail: skip nonnumeric release layouts until a store-specific check can identify them.
 var releaseName = regexp.MustCompile(`^v?[0-9]+([.][0-9]+)+([-+][a-zA-Z0-9._-]+)?$`)
+
+const OldCLIVersions = "Old AI CLI Versions"
+
+// IsCLIReleaseFile checks the layout of a missing backup destination. It
+// cannot establish whether an installed release is safe to remove or replace.
+func IsCLIReleaseFile(home, path string) bool {
+	path = filepath.Clean(path)
+	for _, store := range cliVersionStores {
+		rel, ok := strings.CutPrefix(path, filepath.Join(home, store.dir)+"/")
+		if !ok {
+			continue
+		}
+		version, _, nested := strings.Cut(rel, "/")
+		return releaseName.MatchString(version) && nested == (store.pointer != ".local/bin/claude")
+	}
+	return false
+}
 
 // oldCLIVersions lists releases that are neither active nor the newest. A
 // store whose pointer does not resolve into it is skipped entirely: guessing
@@ -410,7 +433,6 @@ func DefaultConfig() *Config {
 				Name: "Yay Cache",
 				Paths: []string{
 					userHome + "/.cache/yay",
-					userHome + "/.cache/yay/*",
 					userHome + "/.config/yay/cache",
 				},
 				Risk:         Low,
@@ -421,7 +443,6 @@ func DefaultConfig() *Config {
 				Name: "Paru Cache",
 				Paths: []string{
 					userHome + "/.cache/paru",
-					userHome + "/.cache/paru/clone",
 					userHome + "/.config/paru/cache",
 				},
 				Risk:         Low,
@@ -447,8 +468,8 @@ func DefaultConfig() *Config {
 			{
 				Name:         "System Temp",
 				Paths:        []string{"/var/tmp"},
-				Risk:         Low,
-				Selected:     true,
+				Risk:         Medium,
+				Selected:     false,
 				ShredEnabled: false,
 			},
 			{
@@ -539,15 +560,15 @@ func DefaultConfig() *Config {
 			{
 				Name:         "Plex Transcode",
 				Paths:        []string{"/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Cache/Transcode"},
-				Risk:         Low,
-				Selected:     true,
+				Risk:         Medium,
+				Selected:     false,
 				ShredEnabled: false,
 			},
 			{
 				Name:         "Jellyfin Transcode",
 				Paths:        []string{"/var/lib/jellyfin/transcodes"},
-				Risk:         Low,
-				Selected:     true,
+				Risk:         Medium,
+				Selected:     false,
 				ShredEnabled: false,
 			},
 			{
@@ -736,6 +757,12 @@ func rotatedLogFilters() []string {
 }
 
 func (cfg *Config) Normalize() {
+	// Match the old unrestricted defaults without changing custom targets.
+	legacyWorkPaths := map[string]string{
+		"System Temp":        "/var/tmp",
+		"Plex Transcode":     "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Cache/Transcode",
+		"Jellyfin Transcode": "/var/lib/jellyfin/transcodes",
+	}
 	deprecatedDefaults := map[string]bool{
 		"Browser Cache (Safe)": true,
 		"WebKit Cache":         true,
@@ -748,6 +775,11 @@ func (cfg *Config) Normalize() {
 	for _, category := range cfg.Categories {
 		if deprecatedDefaults[category.Name] {
 			continue
+		}
+		if root, ok := legacyWorkPaths[category.Name]; ok && slices.Equal(category.Paths, []string{root}) &&
+			category.MinAgeDays == 0 && len(category.Filters) == 0 && len(category.ExcludePatterns) == 0 {
+			category.Risk = max(Medium, category.Risk)
+			category.Selected = false
 		}
 		if category.Name == "System Logs" {
 			category.Risk = max(Medium, category.Risk)

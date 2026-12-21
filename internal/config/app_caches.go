@@ -162,8 +162,6 @@ func AppCacheCategories(userHome string) []Category {
 			Name: "Lutris App Cache Logs",
 			Roots: []string{
 				userHome + "/.cache/lutris",
-				userHome + "/.cache/lutris/tmp",
-				userHome + "/.cache/lutris/lutris.log",
 				userHome + "/.local/share/lutris/logs",
 			},
 			Leaves:     []string{""},
@@ -199,8 +197,6 @@ func AppCacheCategories(userHome string) []Category {
 			Name: "Flatpak App Caches",
 			Roots: []string{
 				userHome + "/.var/app/*/cache",
-				userHome + "/.var/app/*/cache/tmp",
-				userHome + "/.var/app/*/cache/fontconfig",
 			},
 			Leaves:          []string{""},
 			ExcludePatterns: flatpakExcludes,

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -46,6 +47,7 @@ type CleanComplete struct {
 	FilesTruncated int
 	BytesFreed     uint64
 	Duration       time.Duration
+	Skipped        int
 	BackupCreated  bool
 	BackupPath     string
 	Errors         []string
@@ -62,7 +64,9 @@ type CleanMsg struct {
 type Cleaner struct {
 	cfg           *config.Config
 	safetyConfig  *SafetyConfig
-	backupEnabled bool
+	BackupEnabled bool
+	ScannedAt     time.Time
+	Skipped       int
 	auditLog      *audit.Logger
 	homePath      string
 }
@@ -90,17 +94,14 @@ func NewCleaner(cfg *config.Config) *Cleaner {
 	}
 	safetyCfg := GetDefaultSafetyConfig()
 
-	auditLog, err := audit.NewLogger()
-	if err != nil {
-		log.Printf("Warning: Failed to create audit logger: %v", err)
+	if backups, err := paths.DataDir("backups"); err == nil {
+		safetyCfg.ProtectedPaths = append(safetyCfg.ProtectedPaths, backups)
 	}
 
 	return &Cleaner{
-		cfg:           cfg,
-		safetyConfig:  safetyCfg,
-		backupEnabled: false,
-		auditLog:      auditLog,
-		homePath:      homePath,
+		cfg:          cfg,
+		safetyConfig: safetyCfg,
+		homePath:     homePath,
 	}
 }
 
@@ -112,124 +113,138 @@ func (c *Cleaner) Close() error {
 	return nil
 }
 
-// CleanCategory cleans files from a specific category
-func (c *Cleaner) CleanCategory(ctx context.Context, category *config.Category, dryRun bool, progressCh chan<- CleanMsg) error {
-	defer close(progressCh)
-
-	start := time.Now()
-
-	// Safety checks
-	if err := c.performSafetyChecks(category, dryRun); err != nil {
-		progressCh <- CleanMsg{Error: fmt.Errorf("safety check failed: %w", err)}
+// Preflight applies the same safety and restore rules to previews and live cleans.
+func (c *Cleaner) Preflight(ctx context.Context, category *config.Category) error {
+	if err := c.performSafetyChecks(ctx, category, false); err != nil {
+		return fmt.Errorf("safety check failed: %w", err)
+	}
+	if !c.BackupEnabled {
+		return nil
+	}
+	categories, _, err := safeRestoreCategories(c.cfg)
+	if err != nil {
 		return err
 	}
-
-	// Create backup if not dry run
-	var backupPath string
-	if !dryRun && c.backupEnabled {
-		backupPath = c.createBackup(category)
-		if backupPath == "" {
-			// Backup failed - abort if not in safe mode
-			if c.safetyConfig.SafeMode {
-				progressCh <- CleanMsg{Error: fmt.Errorf("backup creation failed, aborting for safety")}
-				return fmt.Errorf("backup creation failed")
-			}
+	validator, err := validation.NewRestorePathValidator(categories)
+	if err != nil {
+		return err
+	}
+	for _, file := range category.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if category.ShredEnabled || file.CategoryShred {
+			return fmt.Errorf("backup is incompatible with shredding")
+		}
+		if err := validator.ValidatePath(file.Path, file.CategoryName); err != nil {
+			return fmt.Errorf("backup creation failed: cannot restore %q: %w", file.CategoryName, err)
 		}
 	}
+	return nil
+}
 
-	filesDeleted := 0
-	filesTruncated := 0
-	filesFailed := 0
-	bytesFreed := uint64(0)
-	var errorMessages []string
-
-	for _, fileInfo := range category.Files {
+// CleanCategory sends one final result, including completed work on failure or cancellation.
+func (c *Cleaner) CleanCategory(ctx context.Context, category *config.Category, dryRun bool, progressCh chan<- CleanMsg) (err error) {
+	defer close(progressCh)
+	start := time.Now()
+	result := &CleanComplete{Category: category.Name, Errors: []string{}}
+	byCategory := make(map[string]*audit.CleanCounts)
+	if !dryRun && c.auditLog == nil {
+		logger, logErr := audit.NewLogger()
+		if logErr != nil {
+			log.Printf("Warning: failed to create audit logger: %v", logErr)
+		}
+		c.auditLog = logger
+	}
+	defer func() {
+		result.Duration = time.Since(start)
+		result.Skipped = c.Skipped + len(category.Files) - result.FilesDeleted - result.FilesTruncated - len(result.Errors)
+		if !dryRun && c.auditLog != nil {
+			outcome := "success"
+			switch {
+			case errors.Is(err, context.Canceled):
+				outcome = "cancelled"
+			case err != nil:
+				outcome = "failed"
+			case result.Skipped > 0:
+				outcome = "partial"
+			}
+			totals := audit.CleanCounts{Deleted: result.FilesDeleted, Truncated: result.FilesTruncated, Failed: len(result.Errors), LogicalBytes: result.BytesFreed}
+			if logErr := c.auditLog.LogCleanOperation(c.ScannedAt, totals, byCategory, result.Skipped, outcome); logErr != nil {
+				log.Printf("Warning: failed to write cleanup audit: %v", logErr)
+			}
+		}
+		progressCh <- CleanMsg{Complete: result, Error: err}
+	}()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if dryRun {
+		if err = c.performSafetyChecks(ctx, category, true); err != nil {
+			return err
+		}
+	} else {
+		if err = c.Preflight(ctx, category); err != nil {
+			return err
+		}
+		if c.BackupEnabled && len(category.Files) > 0 {
+			result.BackupPath, err = c.createBackup(ctx, category)
+			if err != nil {
+				return fmt.Errorf("backup creation failed, cleanup aborted: %w", err)
+			}
+			result.BackupCreated = true
+		}
+	}
+	for i, file := range category.Files {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
+		case progressCh <- CleanMsg{Progress: &CleanProgress{FilesProcessed: i, BytesFreed: result.BytesFreed, CurrentFile: file.Path, TotalFiles: len(category.Files), TotalBytes: category.Size}}:
 		}
-
-		progressCh <- CleanMsg{
-			Progress: &CleanProgress{
-				FilesProcessed: filesDeleted + filesTruncated + filesFailed,
-				BytesFreed:     bytesFreed,
-				CurrentFile:    fileInfo.Path,
-				TotalFiles:     len(category.Files),
-				TotalBytes:     category.Size,
-			},
+		if err = ctx.Err(); err != nil {
+			return err
 		}
-
-		if dryRun {
-			if fileCleanAction(category, fileInfo) == config.ActionTruncate {
-				filesTruncated++
-			} else {
-				filesDeleted++
-			}
-			bytesFreed += fileInfo.Size
-		} else {
-			// Shredding is enabled per file by the revalidation gate, which reads
-			// it from config. The category-level flag is only meaningful for
-			// callers passing a config category directly.
-			shred := category.ShredEnabled || fileInfo.CategoryShred
-			action := fileCleanAction(category, fileInfo)
-
-			var freed uint64
-			var err error
+		name := file.CategoryName
+		if name == "" {
+			name = category.Name
+		}
+		counts := byCategory[name]
+		if counts == nil {
+			counts = &audit.CleanCounts{}
+			byCategory[name] = counts
+		}
+		action := fileCleanAction(category, file)
+		size := file.Size
+		if !dryRun {
+			var actionErr error
 			if action == config.ActionTruncate {
-				freed, err = c.truncateScannedFile(fileInfo)
+				size, actionErr = c.truncateScannedFile(file)
 			} else {
-				freed, err = c.deleteScannedFile(fileInfo, shred)
+				size, actionErr = c.deleteScannedFile(file, category.ShredEnabled || file.CategoryShred)
 			}
-			if err != nil {
-				filesFailed++
-				errorMessages = append(errorMessages, fmt.Sprintf("%s: %v", fileInfo.Path, err))
+			if actionErr != nil {
+				counts.Failed++
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", file.Path, actionErr))
 				continue
 			}
-			if action == config.ActionTruncate {
-				filesTruncated++
-			} else {
-				filesDeleted++
-			}
-			bytesFreed += freed
 		}
+		if action == config.ActionTruncate {
+			result.FilesTruncated++
+			counts.Truncated++
+		} else {
+			result.FilesDeleted++
+			counts.Deleted++
+		}
+		result.BytesFreed += size
+		counts.LogicalBytes += size
 	}
-
-	duration := time.Since(start)
-
-	var cleanErr error
-	if filesFailed > 0 {
-		cleanErr = moonbiterrors.NewCleanFailedError(
-			category.Name,
-			len(category.Files),
-			filesDeleted,
-			filesFailed,
-			errorMessages,
-		)
+	if len(result.Errors) > 0 {
+		return moonbiterrors.NewCleanFailedError(category.Name, len(category.Files), result.FilesDeleted, len(result.Errors), result.Errors)
 	}
-
-	if c.auditLog != nil {
-		c.auditLog.LogCleanOperation(filesDeleted, bytesFreed, cleanErr)
-	}
-
-	progressCh <- CleanMsg{
-		Complete: &CleanComplete{
-			Category:       category.Name,
-			FilesDeleted:   filesDeleted,
-			FilesTruncated: filesTruncated,
-			BytesFreed:     bytesFreed,
-			Duration:       duration,
-			BackupCreated:  backupPath != "",
-			BackupPath:     backupPath,
-			Errors:         errorMessages,
-		},
-	}
-
-	if cleanErr != nil {
-		progressCh <- CleanMsg{Error: cleanErr}
-	}
-
-	return cleanErr
+	return nil
 }
 
 func fileCleanAction(category *config.Category, file config.FileInfo) config.CleanAction {
@@ -296,8 +311,7 @@ func (c *Cleaner) truncateFileExpected(path string, expected *config.FileInfo) (
 }
 
 // deleteFile removes a single file, optionally shredding it first. It returns
-// the number of bytes actually reclaimed from disk, measured immediately before
-// removal rather than taken from the (possibly stale) scan record.
+// the logical file length measured immediately before removal.
 func (c *Cleaner) deleteFile(path string, shredEnabled bool) (uint64, error) {
 	return c.deleteFileExpected(path, shredEnabled, nil)
 }
@@ -466,7 +480,7 @@ func (c *Cleaner) shredOpenFile(file *os.File, size int64) error {
 	return nil
 }
 
-func (c *Cleaner) performSafetyChecks(category *config.Category, dryRun bool) error {
+func (c *Cleaner) performSafetyChecks(ctx context.Context, category *config.Category, dryRun bool) error {
 	if category.Risk == config.High && !dryRun {
 		if c.safetyConfig.SafeMode {
 			return fmt.Errorf("high-risk category '%s' requires manual confirmation", category.Name)
@@ -484,6 +498,9 @@ func (c *Cleaner) performSafetyChecks(category *config.Category, dryRun bool) er
 	}
 
 	for _, fileInfo := range category.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if c.isProtectedPath(fileInfo.Path) {
 			return moonbiterrors.NewPathProtectedError(fileInfo.Path, c.safetyConfig.ProtectedPaths)
 		}
@@ -542,7 +559,9 @@ func safeRestoreCategories(cfg *config.Config) ([]config.Category, string, error
 	// Built-in system targets and their filters come from the binary. A
 	// user-owned config may add custom cache paths under that user's home, but
 	// cannot authorize privileged restores elsewhere or weaken built-in rules.
-	categories := config.AuthoritativeCategories(config.DefaultConfig())
+	// Restore needs both names when a built-in root also covers a dynamic
+	// target (Thumbnails and Thumbnail Cache).
+	categories := append(config.DefaultConfig().Categories, config.DynamicCategories()...)
 	seen := make(map[string]struct{}, len(categories))
 	for _, category := range categories {
 		seen[strings.ToLower(strings.TrimSpace(category.Name))] = struct{}{}
@@ -565,6 +584,9 @@ func categoryPathsWithinHome(category config.Category, home string) bool {
 		return false
 	}
 	for _, pattern := range category.Paths {
+		if !paths.IsWithin(home, pattern) {
+			return false
+		}
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			return false
@@ -593,79 +615,66 @@ func validateBackupOwner(info os.FileInfo, expectedUID uint32) error {
 	return nil
 }
 
-func (c *Cleaner) createBackup(category *config.Category) string {
-	timestamp := time.Now().Format("20060102_150405")
-
+func (c *Cleaner) createBackup(ctx context.Context, category *config.Category) (string, error) {
 	backupDir, err := paths.DataDir("backups")
 	if err != nil {
-		log.Printf("ERROR: Failed to determine backup directory: %v", err)
-		return ""
+		return "", err
 	}
-
-	if err := paths.MkdirAll(backupDir, 0700); err != nil {
-		mbErr := moonbiterrors.NewBackupFailedError(category.Name, err)
-		log.Printf("ERROR: %s", mbErr.UserMessage())
-		return ""
-	}
-	if err := paths.ChmodDir(backupDir, 0700); err != nil {
-		mbErr := moonbiterrors.NewBackupFailedError(category.Name, err)
-		log.Printf("ERROR: %s", mbErr.UserMessage())
-		return ""
-	}
-
+	timestamp := time.Now().Format("20060102_150405")
 	var backupID [16]byte
 	if _, err := rand.Read(backupID[:]); err != nil {
-		log.Printf("ERROR: Failed to create a unique backup name: %v", err)
-		return ""
+		return "", err
 	}
 	backupPath := filepath.Join(backupDir, fmt.Sprintf("%s_%s_%x.backup",
 		sanitizeName(category.Name), timestamp, backupID))
-
 	backupFilesDir := backupPath + ".files"
-	if err := paths.MkdirAll(backupFilesDir, 0700); err != nil {
-		mbErr := moonbiterrors.NewBackupFailedError(category.Name, err)
-		log.Printf("ERROR: %s", mbErr.UserMessage())
-		return ""
-	}
-	if err := paths.ChmodDir(backupFilesDir, 0700); err != nil {
-		mbErr := moonbiterrors.NewBackupFailedError(category.Name, err)
-		log.Printf("ERROR: %s", mbErr.UserMessage())
-		return ""
+	for _, dir := range []string{backupDir, backupFilesDir} {
+		if err := paths.MkdirAll(dir, 0700); err != nil {
+			return "", err
+		}
+		if err := paths.ChmodDir(dir, 0700); err != nil {
+			return "", err
+		}
 	}
 
-	backupFiles := make([]string, 0, len(category.Files))
-	backupMetadata := make([]backupFileMetadata, 0, len(category.Files))
-	cleanupBackupFiles := func() {
-		for _, path := range backupFiles {
-			if err := paths.Remove(path); err != nil && !os.IsNotExist(err) {
-				log.Printf("ERROR: Failed to remove incomplete backup file %s: %v", path, err)
+	files := make([]backupFileMetadata, 0, len(category.Files))
+	cleanup := func() {
+		for _, file := range files {
+			if err := paths.Remove(backupBlobPath(backupFilesDir, file.Path)); err != nil && !os.IsNotExist(err) {
+				log.Printf("Failed to remove incomplete backup: %v", err)
 			}
 		}
 	}
-
 	for _, file := range category.Files {
-		fileMetadata, err := c.backupFile(file.Path, backupFilesDir)
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return "", err
+		}
+		metadata, err := c.backupFile(file, backupFilesDir)
 		if err != nil {
-			log.Printf("ERROR: Failed to backup file %s: %v", file.Path, err)
-			cleanupBackupFiles()
-			return ""
+			cleanup()
+			return "", fmt.Errorf("copy file %d: %w", len(files)+1, err)
 		}
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(file.Path)))
-		backupFiles = append(backupFiles, filepath.Join(backupFilesDir, hash[:16]))
-		if fileMetadata != nil {
-			fileMetadata.FileInfo = file
-			backupMetadata = append(backupMetadata, *fileMetadata)
+		files = append(files, *metadata)
+	}
+	if err := paths.SyncDir(backupFilesDir); err != nil {
+		cleanup()
+		return "", fmt.Errorf("sync backup directory: %w", err)
+	}
+	if err := c.createBackupMetadata(backupPath, category, timestamp, files...); err != nil {
+		// A directory sync can fail after the manifest was renamed into place.
+		// Keep its files if publication may already have succeeded.
+		if _, statErr := os.Lstat(backupPath + ".json"); os.IsNotExist(statErr) {
+			cleanup()
 		}
+		return "", fmt.Errorf("publish backup metadata: %w", err)
 	}
+	return backupPath, nil
+}
 
-	if err := c.createBackupMetadata(backupPath, category, timestamp, backupMetadata...); err != nil {
-		cleanupBackupFiles()
-		mbErr := moonbiterrors.NewBackupFailedError(category.Name, err)
-		log.Printf("ERROR: %s", mbErr.UserMessage())
-		return ""
-	}
-
-	return backupPath
+func backupBlobPath(dir, path string) string {
+	hash := sha256.Sum256([]byte(path))
+	return filepath.Join(dir, fmt.Sprintf("%x", hash[:8]))
 }
 
 // sanitizeName removes special characters from names for safe filenames
@@ -679,47 +688,33 @@ func sanitizeName(name string) string {
 
 // createBackupMetadata creates a JSON metadata file for the backup
 func (c *Cleaner) createBackupMetadata(backupPath string, category *config.Category, timestamp string, files ...backupFileMetadata) error {
+	mixed := false
+	for _, f := range files {
+		if f.CategoryName != "" && f.CategoryName != category.Name {
+			mixed = true
+		}
+	}
 	metadata := map[string]interface{}{
-		"created_at": time.Now().Format(time.RFC3339),
-		"timestamp":  timestamp,
-		"category":   category.Name,
-		"file_count": len(files),
-		"total_size": category.Size,
-		"files":      files,
+		"per_file_category": mixed,
+		"created_at":        time.Now().Format(time.RFC3339),
+		"timestamp":         timestamp,
+		"category":          category.Name,
+		"file_count":        len(files),
+		"total_size":        category.Size,
+		"files":             files,
 	}
 
-	data, err := json.MarshalIndent(metadata, "", "  ")
-	if err != nil {
-		log.Printf("ERROR: Failed to marshal backup metadata for %s: %v", category.Name, err)
-		return err
-	}
-
-	metaPath := backupPath + ".json"
-	file, err := paths.OpenFile(metaPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		if removeErr := paths.Remove(metaPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			log.Printf("ERROR: Failed to remove incomplete backup metadata %s: %v", metaPath, removeErr)
-		}
-		return err
-	}
-	if err := file.Close(); err != nil {
-		if removeErr := paths.Remove(metaPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			log.Printf("ERROR: Failed to remove incomplete backup metadata %s: %v", metaPath, removeErr)
-		}
-		return err
-	}
-	return nil
+	return paths.AtomicCreateFile(backupPath+".json", 0600, func(file *os.File) error {
+		return json.NewEncoder(file).Encode(metadata)
+	})
 }
 
 // backupFile copies a single file to backup directory
-func (c *Cleaner) backupFile(srcPath, backupDir string) (*backupFileMetadata, error) {
+func (c *Cleaner) backupFile(file config.FileInfo, backupDir string) (*backupFileMetadata, error) {
+	srcPath := file.Path
 	src, err := paths.OpenFile(srcPath, os.O_RDONLY, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open source file %s: %w", srcPath, err)
+		return nil, err
 	}
 	defer src.Close()
 	srcInfo, err := src.Stat()
@@ -727,27 +722,23 @@ func (c *Cleaner) backupFile(srcPath, backupDir string) (*backupFileMetadata, er
 		return nil, fmt.Errorf("stat source file %s: %w", srcPath, err)
 	}
 
-	// Skip if it's a directory (we only backup files)
-	if srcInfo.IsDir() {
-		return nil, nil
+	if err := matchesScannedIdentity(srcInfo, &file); err != nil {
+		return nil, err
 	}
 	if !srcInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("refusing to back up non-regular file %s", srcPath)
 	}
 
-	// Create safe filename (hash of original path to avoid collisions)
-	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(srcPath)))
-	dstPath := filepath.Join(backupDir, hash[:16])
+	dstPath := backupBlobPath(backupDir, srcPath)
 
 	// Copy file
 	dst, err := paths.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		log.Printf("ERROR: Failed to create backup destination %s: %v", dstPath, err)
 		return nil, err
 	}
 
 	digest := sha256.New()
-	copied, err := io.Copy(io.MultiWriter(dst, digest), src)
+	copied, err := io.Copy(io.MultiWriter(dst, digest), io.LimitReader(src, srcInfo.Size()))
 	if err == nil {
 		err = dst.Sync()
 	}
@@ -758,25 +749,18 @@ func (c *Cleaner) backupFile(srcPath, backupDir string) (*backupFileMetadata, er
 	if err == nil && (copied != srcInfo.Size() || currentInfo.Size() != srcInfo.Size() || !currentInfo.ModTime().Equal(srcInfo.ModTime())) {
 		err = fmt.Errorf("source file changed during backup")
 	}
-	closeErr := dst.Close()
-	if err != nil {
-		log.Printf("ERROR: Failed to copy file %s to backup: %v", srcPath, err)
+	if err := errors.Join(err, dst.Close()); err != nil {
 		if removeErr := paths.Remove(dstPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			log.Printf("ERROR: Failed to remove incomplete backup file %s: %v", dstPath, removeErr)
+			return nil, errors.Join(err, removeErr)
 		}
 		return nil, err
-	}
-	if closeErr != nil {
-		if removeErr := paths.Remove(dstPath); removeErr != nil && !os.IsNotExist(removeErr) {
-			log.Printf("ERROR: Failed to remove incomplete backup file %s: %v", dstPath, removeErr)
-		}
-		return nil, closeErr
 	}
 
 	mode := uint32(srcInfo.Mode().Perm())
 	metadata := &backupFileMetadata{
 		FileInfo: config.FileInfo{
-			Path: srcPath, Size: uint64(srcInfo.Size()), ModTime: srcInfo.ModTime().Format(time.RFC3339Nano),
+			Path: srcPath, FileID: paths.FileID(srcInfo), Size: uint64(srcInfo.Size()),
+			ModTime: srcInfo.ModTime().Format(time.RFC3339Nano), CategoryName: file.CategoryName,
 		},
 		Mode:   &mode,
 		SHA256: fmt.Sprintf("%x", digest.Sum(nil)),
@@ -788,14 +772,18 @@ func (c *Cleaner) backupFile(srcPath, backupDir string) (*backupFileMetadata, er
 }
 
 func restoreFile(path string, source io.Reader) error {
-	return restoreFileWithMetadata(path, source, nil)
+	return restoreFileWithMetadata(path, source, nil, true)
 }
 
-func restoreFileWithMetadata(path string, source io.Reader, metadata *backupFileMetadata) error {
+func restoreFileWithMetadata(path string, source io.Reader, metadata *backupFileMetadata, overwrite bool) error {
 	mode := os.FileMode(0600)
 	var previous os.FileInfo
 	current, err := paths.OpenFile(path, os.O_RDONLY, 0)
 	if err == nil {
+		if !overwrite {
+			current.Close()
+			return fmt.Errorf("destination exists, kept the current file")
+		}
 		previous, err = current.Stat()
 		closeErr := current.Close()
 		if err != nil {
@@ -812,7 +800,11 @@ func restoreFileWithMetadata(path string, source io.Reader, metadata *backupFile
 		mode = os.FileMode(*metadata.Mode).Perm()
 	}
 
-	return paths.AtomicWriteFile(path, mode, func(dst *os.File) error {
+	write := paths.AtomicCreateFile
+	if overwrite {
+		write = paths.AtomicWriteFile
+	}
+	return write(path, mode, func(dst *os.File) error {
 		if metadata != nil && metadata.Owner != nil && os.Geteuid() == 0 {
 			if err := dst.Chown(int(metadata.Owner.UID), int(metadata.Owner.GID)); err != nil {
 				return fmt.Errorf("restore original file ownership: %w", err)
@@ -845,7 +837,7 @@ func restoreFileWithMetadata(path string, source io.Reader, metadata *backupFile
 }
 
 // RestoreBackup restores files from a backup
-func RestoreBackup(backupPath string) error {
+func RestoreBackup(backupPath string, overwrite bool) error {
 	backupDir, err := paths.DataDir("backups")
 	if err != nil {
 		return fmt.Errorf("failed to determine backup directory: %w", err)
@@ -887,8 +879,9 @@ func RestoreBackup(backupPath string) error {
 		}
 	}
 	var metadata struct {
-		Category string               `json:"category"`
-		Files    []backupFileMetadata `json:"files"`
+		PerFileCategory bool                 `json:"per_file_category"`
+		Category        string               `json:"category"`
+		Files           []backupFileMetadata `json:"files"`
 	}
 	if err := json.NewDecoder(metaFile).Decode(&metadata); err != nil {
 		metaFile.Close()
@@ -918,86 +911,74 @@ func RestoreBackup(backupPath string) error {
 	// Restore each file
 	for _, file := range metadata.Files {
 		categoryName := metadata.Category
-		if file.CategoryName != "" && !strings.EqualFold(strings.TrimSpace(file.CategoryName), strings.TrimSpace(categoryName)) {
-			msg := fmt.Sprintf("backup file category %q does not match manifest category %q", file.CategoryName, categoryName)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+		if metadata.PerFileCategory {
+			categoryName = file.CategoryName
+		} else if file.CategoryName != "" && !strings.EqualFold(strings.TrimSpace(file.CategoryName), strings.TrimSpace(categoryName)) {
+			restoreErrors = append(restoreErrors, fmt.Sprintf("backup file category %q does not match manifest category %q", file.CategoryName, categoryName))
 			continue
 		}
-		if restoreGuard.isProtectedPath(file.Path) {
-			msg := fmt.Sprintf("protected restore destination %s", file.Path)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+		if restoreGuard.isProtectedPath(file.Path) || paths.IsWithin(backupDir, file.Path) {
+			restoreErrors = append(restoreErrors, fmt.Sprintf("protected restore destination %s", file.Path))
 			continue
 		}
+		replace := overwrite
 		if err := restoreValidator.ValidatePath(file.Path, categoryName); err != nil {
-			msg := fmt.Sprintf("unsafe restore destination %s: %v", file.Path, err)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
-			continue
+			// Removing a release or its marker removes it from discovery.
+			// Only recreate missing files in known version stores. Never
+			// overwrite a release no longer confirmed to be obsolete.
+			if categoryName == config.OldCLIVersions && file.SHA256 != "" && config.IsCLIReleaseFile(homePath, file.Path) {
+				replace = false
+			} else {
+				restoreErrors = append(restoreErrors, fmt.Sprintf("unsafe restore destination %s: %v", file.Path, err))
+				continue
+			}
 		}
 
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(file.Path)))
-		srcPath := filepath.Join(backupFilesDir, hash[:16])
+		srcPath := backupBlobPath(backupFilesDir, file.Path)
 		src, err := paths.OpenFile(srcPath, os.O_RDONLY, 0)
 		if err != nil {
-			msg := fmt.Sprintf("failed to open backup file for %s: %v", file.Path, err)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+			restoreErrors = append(restoreErrors, fmt.Sprintf("failed to open backup file for %s: %v", file.Path, err))
 			continue
 		}
 		srcInfo, err := src.Stat()
 		if err != nil {
 			src.Close()
-			msg := fmt.Sprintf("failed to stat backup file for %s: %v", file.Path, err)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+			restoreErrors = append(restoreErrors, fmt.Sprintf("failed to stat backup file for %s: %v", file.Path, err))
 			continue
 		}
 		if !srcInfo.Mode().IsRegular() {
 			src.Close()
-			msg := fmt.Sprintf("backup file for %s is not a regular file", file.Path)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+			restoreErrors = append(restoreErrors, fmt.Sprintf("backup file for %s is not a regular file", file.Path))
 			continue
 		}
 		if os.Geteuid() == 0 {
 			if err := validateBackupOwner(srcInfo, 0); err != nil {
 				src.Close()
-				msg := fmt.Sprintf("unsafe backup file for %s: %v", file.Path, err)
-				log.Printf("ERROR: %s", msg)
-				restoreErrors = append(restoreErrors, msg)
+				restoreErrors = append(restoreErrors, fmt.Sprintf("unsafe backup file for %s: %v", file.Path, err))
 				continue
 			}
 		}
 		if srcInfo.Size() < 0 || uint64(srcInfo.Size()) != file.Size {
 			src.Close()
-			msg := fmt.Sprintf("backup file for %s has size %d, expected %d", file.Path, srcInfo.Size(), file.Size)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+			restoreErrors = append(restoreErrors, fmt.Sprintf("backup file for %s has size %d, expected %d", file.Path, srcInfo.Size(), file.Size))
 			continue
 		}
 
 		targetDir := filepath.Dir(file.Path)
 		if err := paths.MkdirAll(targetDir, 0755); err != nil {
 			src.Close()
-			msg := fmt.Sprintf("failed to create target directory %s: %v", targetDir, err)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
+			restoreErrors = append(restoreErrors, fmt.Sprintf("failed to create target directory %s: %v", targetDir, err))
 			continue
 		}
 
-		restoreErr := restoreFileWithMetadata(file.Path, src, &file)
+		restoreErr := restoreFileWithMetadata(file.Path, src, &file, replace)
 		srcCloseErr := src.Close()
 		if restoreErr == nil {
 			restoreErr = srcCloseErr
 		}
 
 		if restoreErr != nil {
-			msg := fmt.Sprintf("failed to restore file %s to %s: %v", srcPath, file.Path, restoreErr)
-			log.Printf("ERROR: %s", msg)
-			restoreErrors = append(restoreErrors, msg)
-			continue
+			restoreErrors = append(restoreErrors, fmt.Sprintf("failed to restore file %s to %s: %v", srcPath, file.Path, restoreErr))
 		}
 	}
 

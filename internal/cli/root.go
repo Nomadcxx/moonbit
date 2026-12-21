@@ -33,6 +33,7 @@ var (
 	fromLauncher      bool
 	dryRun            bool
 	cleanForce        bool
+	cleanBackup       bool
 	scanNoPrompt      bool
 	listCategories    bool
 	includeCategories []string
@@ -41,13 +42,6 @@ var (
 	// reviewed: CleanSession refuses a cache from any other scan.
 	cleanScannedAt time.Time
 	scanMode       string // "quick", "deep", or "" (all)
-)
-
-// Constants for scan operations
-const (
-	// ScanDelayBetweenCategories is the delay between scanning different categories
-	// to prevent overwhelming the filesystem and provide smoother progress updates
-	ScanDelayBetweenCategories = 100 * time.Millisecond
 )
 
 var rootCmd = &cobra.Command{
@@ -139,7 +133,7 @@ var scanCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		if jsonOut {
-			return // scanAllCategories already emitted the terminal done event
+			return
 		}
 		if scanNoPrompt {
 			return
@@ -333,18 +327,25 @@ func scanAndSave(mode string) (*config.SessionCache, *config.Config, error) {
 		fmt.Fprintln(os.Stderr, "Warning: cleaning AI Agent Old Sessions permanently deletes saved conversations and resume history.")
 	}
 	scannedAt := time.Now()
-	totalSize, totalFiles, scanResults, err := scanAllCategories(s, categories, scannedAt)
+	cache, scanned, failures, err := scanAllCategories(s, categories, scannedAt)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	cache := &config.SessionCache{ScanResults: &scanResults, TotalSize: totalSize, TotalFiles: totalFiles, ScannedAt: scannedAt}
+	if err := jsonContext().Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := saveScanResults(cache); err != nil {
 		return nil, nil, err
 	}
 
-	if !jsonOut {
-		displayScanResults(totalFiles, totalSize)
+	if jsonOut {
+		done := map[string]any{"files": cache.TotalFiles, "bytes": cache.TotalSize, "categories": scanned, "duration_ms": time.Since(scannedAt).Milliseconds(), "scanned_at": scannedAt}
+		if len(failures) > 0 {
+			done["failed"] = failures
+		}
+		jsonEmit.emit("done", done)
+	} else {
+		displayScanResults(cache.TotalFiles, cache.TotalSize)
 	}
 	return cache, cfg, nil
 }
@@ -426,7 +427,7 @@ func historyRequested() bool {
 }
 
 // scanAllCategories scans all provided categories and aggregates results
-func scanAllCategories(s *scanner.Scanner, categories []config.Category, scannedAt time.Time) (uint64, int, config.Category, error) {
+func scanAllCategories(s *scanner.Scanner, categories []config.Category, scannedAt time.Time) (*config.SessionCache, int, []string, error) {
 	started := time.Now()
 	var totalSize uint64
 	var totalFiles int
@@ -435,10 +436,11 @@ func scanAllCategories(s *scanner.Scanner, categories []config.Category, scanned
 	var scanResults config.Category
 	scanResults.Name = "Total Cleanable"
 	scanResults.Files = []config.FileInfo{}
+	seen := make(map[string]*config.Category)
 
 	for i, category := range categories {
-		if jsonOut && jsonCtx.Err() != nil {
-			return totalSize, totalFiles, scanResults, jsonCtx.Err()
+		if err := jsonContext().Err(); err != nil {
+			return nil, 0, nil, err
 		}
 		if dropReadOnlyPaths(&category) && len(category.Paths) == 0 {
 			if jsonOut {
@@ -469,7 +471,7 @@ func scanAllCategories(s *scanner.Scanner, categories []config.Category, scanned
 		if err != nil {
 			if jsonOut {
 				if jsonCtx.Err() != nil {
-					return totalSize, totalFiles, scanResults, jsonCtx.Err()
+					return nil, 0, nil, jsonCtx.Err()
 				}
 				jsonEmit.emit("category_error", map[string]any{"name": category.Name, "msg": err.Error()})
 			} else {
@@ -480,11 +482,10 @@ func scanAllCategories(s *scanner.Scanner, categories []config.Category, scanned
 		}
 
 		if stats != nil {
-			var categorySize uint64
-			for _, file := range stats.Files {
-				categorySize += file.Size
+			if err := scanner.Deduplicate(stats, seen); err != nil {
+				return nil, 0, nil, err
 			}
-
+			categorySize := stats.Size
 			if jsonOut {
 				done := map[string]any{
 					"name":        category.Name,
@@ -504,34 +505,20 @@ func scanAllCategories(s *scanner.Scanner, categories []config.Category, scanned
 			totalFiles += len(stats.Files)
 			categoriesScanned++
 			scanResults.Files = append(scanResults.Files, stats.Files...)
+			stats.Files = nil
 		}
-
-		// Small delay between scans to prevent overwhelming the filesystem
-		time.Sleep(ScanDelayBetweenCategories)
 	}
 
 	if categoriesScanned == 0 && len(failedCategories) > 0 {
-		return 0, 0, scanResults, fmt.Errorf("all scanned categories failed: %s", strings.Join(failedCategories, "; "))
+		return nil, 0, nil, fmt.Errorf("all scanned categories failed: %s", strings.Join(failedCategories, "; "))
 	}
-	if jsonOut {
-		done := map[string]any{
-			"files":       totalFiles,
-			"bytes":       totalSize,
-			"categories":  categoriesScanned,
-			"duration_ms": time.Since(started).Milliseconds(),
-			"scanned_at":  scannedAt,
-		}
-		if len(failedCategories) > 0 {
-			done["failed"] = failedCategories
-		}
-		jsonEmit.emit("done", done)
-	} else {
+	if !jsonOut {
 		fmt.Println(formatScanSummary(categoriesScanned, totalFiles, totalSize, time.Since(started)))
 		if len(failedCategories) > 0 {
 			fmt.Println(formatScanFailureSummary(failedCategories))
 		}
 	}
-	return totalSize, totalFiles, scanResults, nil
+	return &config.SessionCache{ScanResults: &scanResults, TotalSize: totalSize, TotalFiles: totalFiles, ScannedAt: scannedAt}, categoriesScanned, failedCategories, nil
 }
 
 func formatScanFailureSummary(failures []string) string {
@@ -677,7 +664,7 @@ func cleanFileActionCounts(files []config.FileInfo) (deleted, truncated int) {
 // cleanBegin emits the clean-start event with a per-category rollup of what
 // will actually be deleted (after revalidation). Full paths live in the cache;
 // the panel only needs counts to render the review list.
-func cleanBegin(cache *config.SessionCache, files []config.FileInfo, dryRun bool) {
+func cleanBegin(cache *config.SessionCache, dryRun bool) {
 	if !jsonOut {
 		return
 	}
@@ -685,38 +672,8 @@ func cleanBegin(cache *config.SessionCache, files []config.FileInfo, dryRun bool
 		"files":      cache.TotalFiles,
 		"bytes":      cache.TotalSize,
 		"dry_run":    dryRun,
-		"categories": categoryRollup(files),
+		"categories": session.Summarize(cache).Categories,
 	})
-}
-
-// CategoryStat is a per-category file/byte rollup of a file list.
-type CategoryStat struct {
-	Name  string `json:"name"`
-	Files int    `json:"files"`
-	Bytes uint64 `json:"bytes"`
-}
-
-// categoryRollup aggregates files by CategoryName in first-seen order.
-func categoryRollup(files []config.FileInfo) []CategoryStat {
-	var order []string
-	agg := map[string]*CategoryStat{}
-	for _, f := range files {
-		name := f.CategoryName
-		if name == "" {
-			name = "Other"
-		}
-		if _, ok := agg[name]; !ok {
-			agg[name] = &CategoryStat{Name: name}
-			order = append(order, name)
-		}
-		agg[name].Files++
-		agg[name].Bytes += f.Size
-	}
-	cats := make([]CategoryStat, 0, len(order))
-	for _, n := range order {
-		cats = append(cats, *agg[n])
-	}
-	return cats
 }
 
 // displayScanResults shows the final scan results summary
@@ -725,7 +682,7 @@ func displayScanResults(totalFiles int, totalSize uint64) {
 	fmt.Println(S.Header("Scan Results"))
 	fmt.Println(S.Separator())
 	fmt.Printf("  %s %d\n", S.Bold("Files found:"), totalFiles)
-	fmt.Printf("  %s %s\n", S.Bold("Space available:"), S.Success(utils.HumanizeBytes(totalSize)))
+	fmt.Printf("  %s %s\n", S.Bold("Logical size:"), S.Success(utils.HumanizeBytes(totalSize)))
 }
 
 // CleanSession executes the actual cleaning based on session cache
@@ -777,7 +734,7 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 		if !jsonOut {
 			fmt.Println("No files to clean.")
 		} else {
-			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "freed": 0, "errors": []string{}})
+			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "truncated": 0, "skipped": 0, "dry_run": dryRun, "freed": 0, "errors": []string{}})
 		}
 		return nil
 	}
@@ -795,7 +752,7 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 		if !jsonOut {
 			fmt.Println("No files to clean after category filters.")
 		} else {
-			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "freed": 0, "errors": []string{}})
+			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "truncated": 0, "skipped": 0, "dry_run": dryRun, "freed": 0, "errors": []string{}})
 		}
 		return nil
 	}
@@ -812,15 +769,22 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 	// Re-derive the delete list from config before anything acts on it. The cache
 	// is user-writable and consumed as root, so its paths are claims to verify,
 	// not instructions to follow.
+	before := len(cache.ScanResults.Files)
 	cache, err = revalidateSessionCache(cache, cfg)
 	if err != nil {
 		return err
 	}
-	if cache.TotalFiles == 0 {
+	c := cleaner.NewCleaner(cfg)
+	defer c.Close()
+	c.BackupEnabled = cleanBackup
+	c.ScannedAt = cache.ScannedAt
+	c.Skipped = before - cache.TotalFiles
+	ctx := jsonContext()
+	if cache.TotalFiles == 0 && dryRun {
 		if !jsonOut {
 			fmt.Println("No files to clean: nothing in the scan cache could be verified against the current config.")
 		} else {
-			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "freed": 0, "errors": []string{}})
+			jsonEmit.emit("clean_done", map[string]any{"deleted": 0, "truncated": 0, "skipped": c.Skipped, "dry_run": dryRun, "freed": 0, "errors": []string{}})
 		}
 		return nil
 	}
@@ -830,14 +794,17 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 	}
 
 	if dryRun {
-		cleanBegin(cache, cache.ScanResults.Files, true)
+		if err := c.Preflight(ctx, cache.ScanResults); err != nil {
+			return err
+		}
+		cleanBegin(cache, true)
+		deleted, truncated := cleanFileActionCounts(cache.ScanResults.Files)
 		if jsonOut {
 			jsonEmit.emit("clean_done", map[string]any{
-				"deleted": 0, "freed": uint64(0), "errors": []string{}, "dry_run": true,
+				"deleted": 0, "truncated": 0, "skipped": c.Skipped, "would_delete": deleted, "would_truncate": truncated, "backup": cleanBackup, "freed": uint64(0), "errors": []string{}, "dry_run": true,
 			})
 			return nil
 		}
-		deleted, truncated := cleanFileActionCounts(cache.ScanResults.Files)
 		deletedLabel, truncatedLabel := "files", "files"
 		if deleted == 1 {
 			deletedLabel = "file"
@@ -862,6 +829,9 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 
 		fmt.Println("\n💡 Use --force flag to actually delete files:")
 		fmt.Print("   moonbit clean --force")
+		if cleanBackup {
+			fmt.Print(" --backup")
+		}
 		if scanMode != "" {
 			fmt.Printf(" --mode %s", scanMode)
 		}
@@ -878,12 +848,9 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 		return nil
 	}
 
-	c := cleaner.NewCleaner(cfg)
-	defer c.Close()
-	ctx := jsonContext()
-	cleanBegin(cache, cache.ScanResults.Files, false)
+	cleanBegin(cache, false)
 	if !jsonOut {
-		fmt.Printf("🗑️  Deleting %d files (%s)...\n",
+		fmt.Printf("🗑️  Processing %d files (%s)...\n",
 			cache.TotalFiles, utils.HumanizeBytes(cache.TotalSize))
 	}
 
@@ -891,11 +858,8 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 	// Errors are delivered over progressCh; the return value is redundant here.
 	go func() { _ = c.CleanCategory(ctx, cache.ScanResults, dryRun, progressCh) }()
 
-	var deletedBytes uint64
-	var deletedFiles int
-	var truncatedFiles int
-	var errorsList []string
-
+	var result *cleaner.CleanComplete
+	var cleanErr error
 	// Process cleaning messages
 	for msg := range progressCh {
 		if msg.Progress != nil {
@@ -917,79 +881,55 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 		}
 
 		if msg.Complete != nil {
-			deletedFiles = msg.Complete.FilesDeleted
-			truncatedFiles = msg.Complete.FilesTruncated
-			deletedBytes = msg.Complete.BytesFreed
-			errorsList = msg.Complete.Errors
-
-			if !jsonOut && msg.Complete.BackupCreated {
-				fmt.Printf("   📦 Backup created: %s\n", msg.Complete.BackupPath)
-			}
-			break
-		}
-
-		if msg.Error != nil {
-			return fmt.Errorf("cleaning failed: %w", msg.Error)
+			result, cleanErr = msg.Complete, msg.Error
 		}
 	}
-
+	if result == nil {
+		return fmt.Errorf("cleaning stopped without a result")
+	}
+	if daemonState != nil {
+		daemonState.addCleaned(int64(result.FilesDeleted+result.FilesTruncated), int64(result.BytesFreed))
+	}
+	if cleanErr == nil && cache.TotalFiles > 0 {
+		if err := sessionMgr.Clear(); err != nil {
+			cleanErr = fmt.Errorf("failed to clear scan cache: %w", err)
+		}
+	}
 	if jsonOut {
-		if ctx.Err() != nil {
-			return fmt.Errorf("clean cancelled: %w", ctx.Err())
+		fields := map[string]any{"deleted": result.FilesDeleted, "truncated": result.FilesTruncated, "freed": result.BytesFreed, "skipped": result.Skipped, "failed": len(result.Errors), "errors": result.Errors}
+		if result.BackupCreated {
+			fields["backup"] = filepath.Base(result.BackupPath)
 		}
-		if errorsList == nil {
-			errorsList = []string{}
+		if cleanErr != nil {
+			jsonEmit.failureFields = fields
+		} else {
+			jsonEmit.emit("clean_done", fields)
 		}
-		jsonEmit.emit("clean_done", map[string]any{
-			"deleted": deletedFiles, "freed": deletedBytes, "errors": errorsList,
-		})
-		if len(errorsList) > 0 {
-			// Terminal event already carried the error detail.
-			return nil
-		}
-		_ = clearSessionCache()
-		return nil
+		return cleanErr
 	}
 
-	fmt.Println()
-	fmt.Println(S.Header("Cleaning Complete"))
-	fmt.Println(S.Separator())
-	fmt.Printf("  %s %d\n", S.Bold("Files deleted:"), deletedFiles)
-	fmt.Printf("  %s %d\n", S.Bold("Files truncated:"), truncatedFiles)
-	fmt.Printf("  %s %s\n", S.Bold("Space freed:"), S.Success(utils.HumanizeBytes(deletedBytes)))
-
-	if len(errorsList) > 0 {
-		fmt.Printf("  %s %d files could not be deleted\n", S.Warning("Errors:"), len(errorsList))
-		if len(errorsList) <= 5 {
-			for _, err := range errorsList {
-				fmt.Printf("      - %s\n", err)
-			}
-		}
-		return fmt.Errorf("cleaning incomplete: %d file(s) could not be deleted", len(errorsList))
+	if result.BackupCreated {
+		fmt.Printf("Backup created: %s\n", filepath.Base(result.BackupPath))
 	}
-
-	fmt.Printf("   ⚡ Scan data cleared\n")
-
-	if err := clearSessionCache(); err != nil && !os.IsNotExist(err) {
-		fmt.Printf("   ⚠️  Warning: Could not clear cache file: %v\n", err)
+	fmt.Println(S.Header("Cleanup summary"))
+	fmt.Printf("  Files deleted: %d\n  Files truncated: %d\n  Logical size: %s\n  Skipped: %d\n", result.FilesDeleted, result.FilesTruncated, utils.HumanizeBytes(result.BytesFreed), result.Skipped)
+	for _, detail := range result.Errors[:min(5, len(result.Errors))] {
+		fmt.Printf("  - %s\n", detail)
 	}
-
+	if cleanErr != nil {
+		return fmt.Errorf("cleaning incomplete: %w", cleanErr)
+	}
+	if cache.TotalFiles > 0 {
+		fmt.Println("   ⚡ Scan data cleared")
+	}
 	return nil
-}
-
-func clearSessionCache() error {
-	sessionMgr, err := session.NewManager()
-	if err != nil {
-		return err
-	}
-	return sessionMgr.Clear()
 }
 
 // revalidateSessionCache verifies the on-disk scan cache against config and
 // reports what it discarded. Returns an error only when the cache as a whole is
 // unusable (stale, unverifiable); individual bad entries are dropped.
 func revalidateSessionCache(cache *config.SessionCache, cfg *config.Config) (*config.SessionCache, error) {
-	verified, report, err := validation.RevalidateCache(
+	verified, report, err := validation.RevalidateCacheContext(jsonContext(),
 		cache, config.CleanupCategories(cfg, scanMode, historyRequested()), validation.CacheOptions{IgnorePatterns: cfg.Scan.IgnorePatterns})
 	if err != nil {
 		return nil, err
@@ -1134,23 +1074,18 @@ var backupCmd = &cobra.Command{
 var backupListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List available backups",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		backups, err := cleaner.ListBackups()
 		if err != nil {
-			fmt.Printf("Failed to list backups: %v\n", err)
-			return
+			return fmt.Errorf("list backups: %w", err)
 		}
-
 		if len(backups) == 0 {
 			fmt.Println("No backups found")
-			return
 		}
-
-		fmt.Println("📦 Available Backups:")
-		fmt.Println("===================")
-		for i, backup := range backups {
-			fmt.Printf("%d. %s\n", i+1, backup)
+		for _, backup := range backups {
+			fmt.Println(backup)
 		}
+		return nil
 	},
 }
 
@@ -1158,24 +1093,21 @@ var backupRestoreCmd = &cobra.Command{
 	Use:   "restore [backup-name]",
 	Short: "Restore files from a backup",
 	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		backupName := args[0]
-
-		backupDir, err := paths.DataDir("backups")
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		if name != filepath.Base(name) || !strings.HasSuffix(name, ".backup") {
+			return fmt.Errorf("use a backup name from 'moonbit backup list'")
+		}
+		dir, err := paths.DataDir("backups")
 		if err != nil {
-			fmt.Printf("❌ Failed to determine backup directory: %v\n", err)
-			return
+			return err
 		}
-		backupPath := filepath.Join(backupDir, backupName)
-
-		fmt.Printf("🔄 Restoring backup: %s\n", backupName)
-
-		if err := cleaner.RestoreBackup(backupPath); err != nil {
-			fmt.Printf("❌ Failed to restore backup: %v\n", err)
-			return
+		overwrite, _ := cmd.Flags().GetBool("overwrite")
+		if err := withOpLock(func() error { return cleaner.RestoreBackup(filepath.Join(dir, name), overwrite) }); err != nil {
+			return err
 		}
-
-		fmt.Println("✅ Backup restored successfully!")
+		fmt.Println("Backup restored successfully")
+		return nil
 	},
 }
 
@@ -1278,11 +1210,10 @@ var dockerCmd = &cobra.Command{
 	Long:  "Clean unused Docker images, containers, volumes, and build cache using Docker CLI.\n\nBy default this previews the prune command. Pass --force to apply it.",
 }
 
-func runDockerCleanup(cmd *cobra.Command, operation string) {
+func runDockerCleanup(cmd *cobra.Command, operation string) error {
 	spec, ok := docker.PruneSpecFor(operation)
 	if !ok {
-		fmt.Println("❌ Invalid Docker cleanup operation")
-		return
+		return fmt.Errorf("invalid Docker cleanup operation")
 	}
 	auditLog, _ := audit.NewLogger()
 	if auditLog != nil {
@@ -1297,11 +1228,10 @@ func runDockerCleanup(cmd *cobra.Command, operation string) {
 
 	checkCmd := exec.Command("docker", "version")
 	if err := checkCmd.Run(); err != nil {
-		fmt.Println("❌ Docker is not installed or not running")
 		if auditLog != nil {
 			auditLog.LogDockerOperation(spec.AuditOperation, []string{}, "failed", err)
 		}
-		return
+		return fmt.Errorf("cannot connect to Docker: %w", err)
 	}
 
 	fmt.Println("\n📊 Current Docker disk usage:")
@@ -1314,7 +1244,7 @@ func runDockerCleanup(cmd *cobra.Command, operation string) {
 		fmt.Printf("\nDRY RUN - would run: docker %s\n", strings.Join(spec.Args, " "))
 		fmt.Println("\n💡 Use --force to actually prune:")
 		fmt.Printf("   moonbit docker %s --force\n", operation)
-		return
+		return nil
 	}
 
 	fmt.Printf("\n🗑️  Running: docker %s\n", strings.Join(spec.Args, " "))
@@ -1331,14 +1261,8 @@ func runDockerCleanup(cmd *cobra.Command, operation string) {
 		auditLog.LogDockerOperation(spec.AuditOperation, spec.Args, result, err)
 	}
 	if err != nil {
-		if operation == docker.OperationAll {
-			fmt.Printf("❌ Failed to prune Docker resources: %v\n", err)
-		} else {
-			fmt.Printf("❌ Failed to prune images: %v\n", err)
-		}
-		return
+		return fmt.Errorf("docker prune failed: %w", err)
 	}
-
 	if operation == docker.OperationAll {
 		fmt.Println("\n📊 Updated Docker disk usage:")
 		dfAfter := exec.Command("docker", "system", "df")
@@ -1346,24 +1270,25 @@ func runDockerCleanup(cmd *cobra.Command, operation string) {
 		dfAfter.Stderr = os.Stderr
 		_ = dfAfter.Run()
 		fmt.Println("\nDocker cleanup complete!")
-		return
+		return nil
 	}
 	fmt.Println("✅ Docker images cleaned successfully!")
+	return nil
 }
 
 var dockerImagesCmd = &cobra.Command{
 	Use:   docker.OperationImages,
 	Short: "Remove unused Docker images",
-	Run: func(cmd *cobra.Command, args []string) {
-		runDockerCleanup(cmd, docker.OperationImages)
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runDockerCleanup(cmd, docker.OperationImages)
 	},
 }
 
 var dockerAllCmd = &cobra.Command{
 	Use:   docker.OperationAll,
 	Short: "Remove all unused Docker resources",
-	Run: func(cmd *cobra.Command, args []string) {
-		runDockerCleanup(cmd, docker.OperationAll)
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runDockerCleanup(cmd, docker.OperationAll)
 	},
 }
 
@@ -1903,6 +1828,7 @@ func init() {
 
 	backupCmd.AddCommand(backupListCmd)
 	backupCmd.AddCommand(backupRestoreCmd)
+	backupRestoreCmd.Flags().Bool("overwrite", false, "Replace existing files at their original paths")
 
 	journalCmd.AddCommand(journalVacuumCmd)
 	journalVacuumCmd.Flags().String("size", "", "Shrink journal to this size (e.g. 500M, 1G)")
@@ -1938,6 +1864,7 @@ func init() {
 		c.PreRunE = checkApplyFlags
 	}
 	scanCmd.PreRunE = checkCategoryFlags
+	cleanCmd.Flags().BoolVar(&cleanBackup, "backup", false, "Back up all selected files before cleaning")
 	cleanCmd.Flags().Bool("rescan", false, "Scan and clean the same files under one lock")
 
 	// Scan mode flags

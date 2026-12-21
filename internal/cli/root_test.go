@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nomadcxx/moonbit/internal/cleaner"
 	"github.com/Nomadcxx/moonbit/internal/config"
 	"github.com/Nomadcxx/moonbit/internal/duplicates"
+	"github.com/Nomadcxx/moonbit/internal/oplock"
 	"github.com/Nomadcxx/moonbit/internal/paths"
 	"github.com/Nomadcxx/moonbit/internal/scanner"
 	"github.com/Nomadcxx/moonbit/internal/session"
@@ -447,7 +449,7 @@ func TestDockerOutputMatchesExecutedPruneCommands(t *testing.T) {
 			writeExecutable(t, filepath.Join(binDir, "docker"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DOCKER_LOG\"\nexit 0\n")
 			t.Setenv("DOCKER_LOG", logPath)
 
-			output := captureStdout(t, func() { tt.command.Run(tt.command, nil) })
+			output := captureStdout(t, func() { require.NoError(t, tt.command.RunE(tt.command, nil)) })
 			assert.Contains(t, output, "DRY RUN")
 			assert.Contains(t, output, tt.preview)
 
@@ -456,13 +458,15 @@ func TestDockerOutputMatchesExecutedPruneCommands(t *testing.T) {
 			assert.NotContains(t, string(logged), "prune")
 
 			require.NoError(t, tt.command.Flags().Set("force", "true"))
-			forceOut := captureStdout(t, func() { tt.command.Run(tt.command, nil) })
+			forceOut := captureStdout(t, func() { require.NoError(t, tt.command.RunE(tt.command, nil)) })
 			assert.NotContains(t, forceOut, "DRY RUN")
 			assert.Contains(t, forceOut, tt.preview)
 
 			logged, err = os.ReadFile(logPath)
 			require.NoError(t, err)
 			assert.Contains(t, string(logged), "prune")
+			writeExecutable(t, filepath.Join(binDir, "docker"), "#!/bin/sh\ncase \"$*\" in *prune*) exit 7;; esac\n")
+			require.ErrorContains(t, tt.command.RunE(tt.command, nil), "prune failed")
 		})
 	}
 }
@@ -678,11 +682,12 @@ func TestScanSkipsCategoriesOnReadOnlyFilesystems(t *testing.T) {
 	var files int
 	output := captureStdout(t, func() {
 		var err error
-		_, files, _, err = scanAllCategories(s, []config.Category{
+		cache, _, _, err := scanAllCategories(s, []config.Category{
 			{Name: "Home Cache", Paths: []string{roDir}},
 			{Name: "System Cache", Paths: []string{rwDir}},
 		}, time.Now())
 		require.NoError(t, err)
+		files = cache.TotalFiles
 	})
 	assert.Contains(t, output, "Skipping Home Cache (read-only to this process)")
 	assert.Equal(t, 1, files)
@@ -881,4 +886,179 @@ func TestRejectAmbiguousFlags(t *testing.T) {
 		require.NoError(t, cmd.Flags().Parse(args))
 		require.Error(t, applyCleanFlags(cmd), "%v", args)
 	}
+}
+
+func TestCleanBackupRoundTrip(t *testing.T) {
+	root := isolate(t)
+	one, two := filepath.Join(root, "private-a"), filepath.Join(root, "private-b")
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{
+		{Name: "Example A", Paths: []string{filepath.Join(root, "private-?")}, Selected: true, Filters: []string{"-a$"}},
+		{Name: "Example B", Paths: []string{two}, Selected: true},
+	}
+	for _, path := range []string{one, two} {
+		require.NoError(t, os.WriteFile(path, []byte(filepath.Base(path)), 0600))
+	}
+	conf, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, conf))
+	cache, rules, err := scanAndSave("quick")
+	require.NoError(t, err)
+	require.Equal(t, 2, cache.TotalFiles)
+	original := cleanBackup
+	t.Cleanup(func() { cleanBackup = original })
+	require.NoError(t, cleanCmd.Flags().Set("backup", "true"))
+	preview := captureStdout(t, func() { require.NoError(t, cleanSession(true, cache, rules)) })
+	require.Contains(t, preview, "--backup")
+	logPath, err := paths.DataDir("logs", "audit.log")
+	require.NoError(t, err)
+	require.NoFileExists(t, logPath)
+	backups, err := cleaner.ListBackups()
+	require.NoError(t, err)
+	require.Empty(t, backups)
+	require.NoError(t, cleanSession(false, cache, rules))
+	require.NoFileExists(t, one)
+	require.NoFileExists(t, two)
+	backups, err = cleaner.ListBackups()
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
+	require.NoError(t, backupRestoreCmd.RunE(backupRestoreCmd, backups))
+	for _, path := range []string{one, two} {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Base(path), string(data))
+	}
+	require.ErrorContains(t, backupRestoreCmd.RunE(backupRestoreCmd, backups), "destination exists")
+	require.Error(t, backupRestoreCmd.RunE(backupRestoreCmd, []string{"missing.backup"}))
+}
+
+func TestBackupRestoresRemovedDynamicTargets(t *testing.T) {
+	root := isolate(t)
+	store := filepath.Join(root, ".local/share/claude/versions")
+	old, active := filepath.Join(store, "1.0"), filepath.Join(store, "2.0")
+	thumbnail := filepath.Join(root, ".cache/thumbnails/image")
+	launcher := filepath.Join(root, ".local/bin/claude")
+	require.NoError(t, os.MkdirAll(filepath.Dir(launcher), 0700))
+	require.NoError(t, os.Symlink(active, launcher))
+	for _, path := range []string{old, active, thumbnail} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+		require.NoError(t, os.WriteFile(path, []byte(filepath.Base(path)), 0700))
+	}
+	past := time.Now().Add(-40 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(old, past, past))
+	require.NoError(t, os.Chtimes(thumbnail, past, past))
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{}
+	conf, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, conf))
+	original, mode := cleanBackup, scanMode
+	t.Cleanup(func() { cleanBackup, scanMode = original, mode })
+	cleanBackup, scanMode = true, "deep"
+	cache, rules, err := scanAndSave(scanMode)
+	require.NoError(t, err)
+	require.Equal(t, 2, cache.TotalFiles)
+	require.NoError(t, cleanSession(false, cache, rules))
+	require.NoFileExists(t, old)
+	require.NoFileExists(t, thumbnail)
+	require.FileExists(t, active)
+	backups, err := cleaner.ListBackups()
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
+	require.NoError(t, backupRestoreCmd.RunE(backupRestoreCmd, backups))
+	for _, path := range []string{old, active, thumbnail} {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Base(path), string(data))
+	}
+	// A later installation can make the restored version active.
+	require.NoError(t, os.Remove(launcher))
+	require.NoError(t, os.Symlink(old, launcher))
+	require.NoError(t, os.WriteFile(old, []byte("reinstalled"), 0700))
+	backup, err := paths.DataDir("backups", backups[0])
+	require.NoError(t, err)
+	require.ErrorContains(t, cleaner.RestoreBackup(backup, true), "destination exists")
+	data, err := os.ReadFile(launcher)
+	require.NoError(t, err)
+	require.Equal(t, "reinstalled", string(data))
+}
+
+func TestPanelTerminalEventsAndPartialCleanup(t *testing.T) {
+	root := isolate(t)
+	origLock, origState := oplock.Path, daemonState
+	oplock.Path = filepath.Join(root, "lock")
+	daemonState = &DaemonState{}
+	t.Cleanup(func() { oplock.Path = origLock; daemonState = origState })
+	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
+	for _, path := range []string{first, second} {
+		require.NoError(t, os.WriteFile(path, []byte("data"), 0600))
+	}
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{{Name: "Logs", Paths: []string{first, second}, Selected: true, Action: config.ActionTruncate}}
+	conf, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, conf))
+	scan := `{"cmd":"scan","categories":["Logs"]}`
+	dir := os.Getenv("XDG_CACHE_HOME")
+	t.Setenv("XDG_CACHE_HOME", first)
+	events := privilegedRoundTrip(t, scan)
+	require.NotEmpty(t, events)
+	for _, event := range events {
+		require.NotEqual(t, "done", event["t"])
+	}
+	require.Contains(t, events[len(events)-1]["msg"], "save session cache")
+	t.Setenv("XDG_CACHE_HOME", dir)
+	events = privilegedRoundTrip(t, scan)
+	last := events[len(events)-1]
+	require.Equal(t, "done", last["t"])
+	require.NoError(t, os.Link(second, second+".link"))
+	req := `{"cmd":"clean","force":true,"scanned_at":"` + last["scanned_at"].(string) + `"}`
+	events = privilegedRoundTrip(t, req)
+	for _, event := range events {
+		require.NotEqual(t, "clean_done", event["t"])
+	}
+	last = events[len(events)-1]
+	require.Equal(t, "error", last["t"])
+	require.EqualValues(t, 1, last["truncated"])
+	require.EqualValues(t, 1, last["failed"])
+	mgr, err := session.NewManager()
+	require.NoError(t, err)
+	require.True(t, mgr.Exists())
+	data, err := os.ReadFile(second)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(data))
+	require.NoError(t, os.Remove(second+".link"))
+	events = privilegedRoundTrip(t, req)
+	last = events[len(events)-1]
+	require.Equal(t, "clean_done", last["t"])
+	require.EqualValues(t, 1, last["truncated"])
+	require.EqualValues(t, 1, last["skipped"])
+	require.False(t, mgr.Exists())
+	require.EqualValues(t, 2, daemonState.stats().FilesCleaned)
+	require.EqualValues(t, 8, daemonState.stats().SpaceFreed)
+}
+
+func TestOverlappingCategoriesRequireMatchingActions(t *testing.T) {
+	dir := isolate(t)
+	path := filepath.Join(dir, "test")
+	require.NoError(t, os.WriteFile(path, []byte("keep"), 0600))
+	cfg := config.DefaultConfig()
+	cfg.Categories = []config.Category{{Name: "A", Paths: []string{path}}, {Name: "B", Paths: []string{path}}}
+	s := scanner.NewScanner(cfg)
+	cache, _, _, err := scanAllCategories(s, cfg.Categories, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, 1, cache.TotalFiles)
+	require.EqualValues(t, 4, cache.TotalSize)
+	cfg.Categories[1].Action = config.ActionTruncate
+	_, _, _, err = scanAllCategories(s, cfg.Categories, time.Now())
+	require.ErrorContains(t, err, "conflicting")
+	cache.ScanResults.Files = append(cache.ScanResults.Files, scannedEntry(t, path, "B"))
+	_, err = revalidateSessionCache(cache, cfg)
+	require.ErrorContains(t, err, "conflicting")
+}
+
+func TestOversizedPanelRequest(t *testing.T) {
+	var out bytes.Buffer
+	servePanel(strings.NewReader(strings.Repeat(" ", 64<<10)+"\n"), &out, false)
+	require.Contains(t, out.String(), "request too large")
 }

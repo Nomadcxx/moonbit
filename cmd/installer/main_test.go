@@ -321,3 +321,48 @@ esac
 		}
 	}
 }
+
+func TestSourceUnitsLeavePackageInstallationAlone(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if !strings.HasPrefix(desktopFile, "/usr/local/share/") || !strings.HasPrefix(iconFile, "/usr/local/share/") {
+		t.Fatal("launcher would overwrite package assets")
+	}
+	for _, file := range systemdUnitFiles() {
+		data, err := os.ReadFile(filepath.Join("..", "..", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, filepath.Base(file)), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owned, err := sourceUnits(dir, true)
+	if err != nil || len(owned) != 5 {
+		t.Fatalf("reinstall %v %v", owned, err)
+	}
+	if err := removeSourceUnits(dir); err == nil {
+		t.Fatal("missing systemctl must abort uninstall")
+	}
+	for _, name := range owned {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(name, ".service") {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("[Service]\nExecStart=/usr/bin/moonbit scan\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := sourceUnits(dir, true); err == nil {
+		t.Fatal("would overwrite package units")
+	}
+	if err := removeSourceUnits(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range owned {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

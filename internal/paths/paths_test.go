@@ -54,3 +54,17 @@ func TestHomeDirWorksWithoutHomeEnv(t *testing.T) {
 	assert.True(t, filepath.IsAbs(home))
 	_, _ = os.Stat(home)
 }
+
+func TestAtomicCreateDoesNotReplaceConcurrentFile(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "recreated")
+	err := AtomicCreateFile(target, 0600, func(f *os.File) error {
+		if _, err := f.WriteString("backup"); err != nil {
+			return err
+		}
+		return os.WriteFile(target, []byte("recent"), 0600)
+	})
+	require.ErrorIs(t, err, os.ErrExist)
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "recent", string(data))
+}

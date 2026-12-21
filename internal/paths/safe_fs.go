@@ -35,6 +35,16 @@ func MkdirAll(path string, perm os.FileMode) error {
 	return syscall.Close(fd)
 }
 
+// SyncDir persists the names of files created in a directory.
+func SyncDir(path string) error {
+	fd, err := openDir(path, false, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	return syscall.Fsync(fd)
+}
+
 // ChmodDir changes a directory's permissions without following symbolic links.
 func ChmodDir(path string, perm os.FileMode) error {
 	fd, err := openDir(path, false, 0)
@@ -226,6 +236,15 @@ func AtomicWriteUserFile(path string, dirPerm, perm os.FileMode, write func(*os.
 // directory, then replaces the destination with one rename. A failed write
 // leaves any existing destination untouched.
 func AtomicWriteFile(path string, perm os.FileMode, write func(*os.File) error) error {
+	return atomicWrite(path, perm, write, true)
+}
+
+// AtomicCreateFile refuses to replace a destination even if it appeared during the write.
+func AtomicCreateFile(path string, perm os.FileMode, write func(*os.File) error) error {
+	return atomicWrite(path, perm, write, false)
+}
+
+func atomicWrite(path string, perm os.FileMode, write func(*os.File) error, overwrite bool) error {
 	if path == "" || write == nil {
 		return &os.PathError{Op: "write", Path: path, Err: syscall.EINVAL}
 	}
@@ -308,7 +327,12 @@ func AtomicWriteFile(path string, perm os.FileMode, write func(*os.File) error) 
 		return &os.PathError{Op: "close temporary file", Path: path, Err: err}
 	}
 	temp = nil
-	if err := syscall.Renameat(dirFD, tempName, dirFD, name); err != nil {
+	if overwrite {
+		err = syscall.Renameat(dirFD, tempName, dirFD, name)
+	} else {
+		err = unix.Renameat2(dirFD, tempName, dirFD, name, unix.RENAME_NOREPLACE)
+	}
+	if err != nil {
 		return &os.PathError{Op: "rename temporary file", Path: path, Err: err}
 	}
 	committed = true

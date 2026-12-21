@@ -21,8 +21,6 @@ RestartSec=30
 # Security hardening (matching existing service files)
 PrivateTmp=yes
 NoNewPrivileges=yes
-# Match `sudo moonbit`: every category the TUI cleans lives under /var or a
-# user's home, so only /usr, /boot and /etc stay read-only.
 ProtectSystem=full
 RuntimeDirectory=moonbit
 # Keep /run/moonbit/op.lock: the TUI or the panel may hold it across a stop.

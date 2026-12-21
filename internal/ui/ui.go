@@ -3,11 +3,11 @@ package ui
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +77,9 @@ type CategoryInfo struct {
 	Name    string
 	Enabled bool
 	Files   int
+	Bytes   uint64
+	Action  config.CleanAction
+	group   []config.FileInfo
 	Size    string
 }
 
@@ -92,18 +95,18 @@ type Model struct {
 	scanMode    string // "quick" or "deep"
 
 	// Scan state
-	scanActive      bool
-	scanStarted     time.Time
-	scanOutput      strings.Builder
-	scanResults     *config.SessionCache
-	scanProgress    float64
-	currentPhase    string
-	scanError       string
-	scanWarning     string
-	filesScanned    int
-	bytesScanned    uint64
-	currentFile     string
-	totalFilesGuess int
+	scanActive  bool
+	scanStarted time.Time
+	cancel      context.CancelFunc
+	progress    tickMsg
+	scanResults *config.SessionCache
+
+	currentPhase string
+	scanError    string
+	scanWarning  string
+	filesScanned int
+	bytesScanned uint64
+	currentFile  string
 
 	// Clean state
 	cleanActive         bool
@@ -118,6 +121,7 @@ type Model struct {
 	// Categories for selection
 	categories    []CategoryInfo
 	selectedCount int
+	confirmOffset int
 
 	// Shift+X popup listing the highlighted category's files
 	filePreviewOpen   bool
@@ -190,53 +194,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
-		// Initialize viewports with proper dimensions
+		// Reserve the header, panel, summary and footer before paging rows.
+		width := max(1, m.width-10)
 		if !m.viewportReady {
-			// Reserve space for header (8 lines), footer (3 lines), and padding
-			contentHeight := m.height - 15
-			if contentHeight < 10 {
-				contentHeight = 10
-			}
-
-			m.categoryViewport = viewport.New(m.width-4, contentHeight)
-			m.resultsViewport = viewport.New(m.width-4, contentHeight)
+			m.categoryViewport = viewport.New(width, 1)
+			m.resultsViewport = viewport.New(width, 1)
 			m.viewportReady = true
-		} else {
-			// Update viewport dimensions on window resize
-			contentHeight := m.height - 15
-			if contentHeight < 10 {
-				contentHeight = 10
-			}
-
-			m.categoryViewport.Width = m.width - 4
-			m.categoryViewport.Height = contentHeight
-			m.resultsViewport.Width = m.width - 4
-			m.resultsViewport.Height = contentHeight
+		}
+		m.categoryViewport.Width = width
+		m.resultsViewport.Width = width
+		m.categoryViewport.Height = max(1, m.height-17)
+		m.resultsViewport.Height = max(1, m.height-15)
+		m.confirmOffset = min(m.confirmOffset, max(0, m.selectedCount-m.confirmPageSize()))
+		if m.filePreviewOpen {
+			m.filePreviewOffset = min(m.filePreviewOffset, max(0, m.categories[m.menuIndex].Files-m.previewBodyHeight()))
 		}
 	case tickMsg:
-		// Update progress display if scanning
-		if m.scanActive && m.totalFilesGuess > 0 {
-			prog := float64(m.filesScanned) / float64(m.totalFilesGuess)
-			m.scanProgress = prog
-			if m.currentFile != "" {
-				m.currentPhase = fmt.Sprintf("Scanning: %s", filepath.Base(m.currentFile))
+		if msg == nil || msg != m.progress {
+			return m, nil
+		}
+		if m.cancel != nil {
+			select {
+			case update := <-msg:
+				m.currentPhase = update.Phase
+				m.filesScanned = update.FilesScanned
+				if m.cleanActive {
+					m.currentPhase = fmt.Sprintf("Processed %d/%d files (%s)", update.FilesScanned, update.Total, utils.HumanizeBytes(update.BytesScanned))
+				}
+				m.bytesScanned = update.BytesScanned
+				m.currentFile = update.CurrentPath
+			default:
 			}
 		}
-		// Continue ticking while scan is active
-		if m.scanActive || m.cleanActive {
-			return m, tick()
-		}
-		return m, nil
-	case scanProgressMsg:
-		m.scanProgress = msg.Progress
-		m.currentPhase = msg.Phase
-		m.filesScanned = msg.FilesScanned
-		m.bytesScanned = msg.BytesScanned
-		m.currentFile = msg.CurrentPath
-		return m, nil
+		return m, tick(msg)
 	case scanCompleteMsg:
+		if !m.scanActive {
+			return m, nil
+		}
+		m.finishOperation()
 		return m.handleScanComplete(msg)
 	case cleanCompleteMsg:
+		if !m.cleanActive {
+			return m, nil
+		}
+		m.finishOperation()
 		return m.handleCleanComplete(msg)
 	case timerCommandMsg:
 		m.currentPhase = msg.message
@@ -280,6 +281,17 @@ func (m Model) handleCompleteKey() (tea.Model, tea.Cmd) {
 
 // handleKey processes keyboard input
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.scanActive || m.cleanActive {
+		switch msg.String() {
+		case "esc", "ctrl+c", "q":
+			if m.cancel != nil {
+				m.cancel()
+				m.cancel = nil
+				m.currentPhase = "Cancelling…"
+			}
+		}
+		return m, nil
+	}
 	if m.mode == ModeSelect {
 		if m.filePreviewOpen {
 			return m.handleFilePreviewKey(msg)
@@ -289,15 +301,55 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filePreviewOffset = 0
 			return m, nil
 		}
-	}
-
-	// Allow viewport scrolling in certain modes
-	if m.mode == ModeSelect || m.mode == ModeResults {
+		page := max(1, m.categoryViewport.Height)
 		switch msg.String() {
-		case "pgup", "pgdown", "home", "end":
-			// These keys will be handled by viewport update in Update()
+		case "pgup":
+			m.menuIndex = max(0, m.menuIndex-page)
+		case "pgdown":
+			m.menuIndex = min(m.maxMenuIndex(), m.menuIndex+page)
+		case "home":
+			m.menuIndex = 0
+		case "end":
+			m.menuIndex = m.maxMenuIndex()
+		}
+	}
+	if m.mode == ModeConfirm {
+		page := m.confirmPageSize()
+		last := max(0, m.selectedCount-page)
+		switch msg.String() {
+		case "pgup":
+			m.confirmOffset = max(0, m.confirmOffset-page)
+		case "pgdown":
+			m.confirmOffset = min(last, m.confirmOffset+page)
+		case "home":
+			m.confirmOffset = 0
+		case "end":
+			m.confirmOffset = last
+		case "esc":
+			m.mode = ModeSelect
+			m.menuIndex = len(m.categories) + 1
 			return m, nil
-
+		}
+	}
+	if m.mode == ModeResults {
+		switch msg.String() {
+		case "up", "down", "pgup", "pgdown", "home", "end":
+			m.resultsViewport.SetContent(m.resultsContent())
+			switch msg.String() {
+			case "up":
+				m.resultsViewport.ScrollUp(1)
+			case "down":
+				m.resultsViewport.ScrollDown(1)
+			case "pgup":
+				m.resultsViewport.PageUp()
+			case "pgdown":
+				m.resultsViewport.PageDown()
+			case "home":
+				m.resultsViewport.GotoTop()
+			case "end":
+				m.resultsViewport.GotoBottom()
+			}
+			return m, nil
 		}
 	}
 
@@ -455,37 +507,65 @@ func (m Model) handleMenuSelect() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// tick creates a ticker command for progress updates
-func tick() tea.Cmd {
-	return tea.Tick(time.Millisecond*100, func(t time.Time) tea.Msg {
-		return tickMsg(t)
-	})
+// A tick carries its own operation's channel. A late tick cannot restart
+// polling for a completed operation or overwrite a newer operation's state.
+type tickMsg chan scanProgressMsg
+
+func tick(updates tickMsg) tea.Cmd {
+	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return updates })
+}
+
+func (m *Model) beginOperation() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	m.progress = make(tickMsg, 1)
+	return ctx
+}
+
+func (m *Model) finishOperation() {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.cancel = nil
+	m.progress = nil
+}
+
+// Keep only the latest update. Each operation has a single producer.
+func (updates tickMsg) publish(update scanProgressMsg) {
+	if updates == nil {
+		return
+	}
+	select {
+	case <-updates:
+	default:
+	}
+	updates <- update
 }
 
 // startScan initiates scanning
 func (m Model) startScan() (tea.Model, tea.Cmd) {
 	m.mode = ModeScanProgress
 	m.scanActive = true
+	m.cleanError = ""
+	m.resultsViewport.GotoTop()
 	m.scanStarted = time.Now()
-	m.scanProgress = 0
+	ctx := m.beginOperation()
 	if m.scanMode == "deep" {
 		m.currentPhase = "Starting deep scan..."
 	} else {
 		m.currentPhase = "Starting quick scan (safe caches)..."
 	}
-	m.scanOutput.Reset()
 
 	// Reset progress state
 	m.filesScanned = 0
 	m.bytesScanned = 0
 	m.currentFile = ""
-	m.totalFilesGuess = 0
 
-	return m, tea.Batch(runScanCmd(m.cfg, m.scanMode), tick())
+	return m, tea.Batch(runScanCmd(ctx, m.cfg, m.scanMode, m.progress), tick(m.progress))
 }
 
 // runScanCmd executes the scan using the scanner package directly
-func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
+func runScanCmd(ctx context.Context, cfg *config.Config, scanMode string, updates tickMsg) tea.Cmd {
 	return func() tea.Msg {
 		// The daemon, the timers and the desktop panel write the same cache.
 		release, err := oplock.TryAcquire()
@@ -494,38 +574,40 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 		}
 		defer release()
 		categories := config.CleanupCategories(cfg, scanMode, false)
-		ctx := context.Background()
 		s := scanner.NewScanner(cfg)
 
+		seen := make(map[string]*config.Category)
 		var scannedCategories []config.Category
 		var scanFailures []string
 		var totalSize uint64
 		var totalFiles int
-		var totalFilesScanned int
-		categoriesScanned := 0
 
 		// Scan categories based on mode
 		for _, category := range categories {
+			if ctx.Err() != nil {
+				return scanCompleteMsg{Error: "Scan cancelled"}
+			}
 			if !uiCategoryPathExists(category) {
 				continue
 			}
 
+			updates.publish(scanProgressMsg{Phase: category.Name, FilesScanned: totalFiles, BytesScanned: totalSize})
 			progressCh := make(chan scanner.ScanMsg, 10)
 			go s.ScanCategory(ctx, &category, progressCh)
 
 			// Collect results for this category
 			for msg := range progressCh {
-				// Forward progress updates (but we can't send them from here)
-				// We'll track total files scanned for final progress
-				if msg.Progress != nil {
-					totalFilesScanned += msg.Progress.FilesScanned
+				if p := msg.Progress; p != nil {
+					updates.publish(scanProgressMsg{Phase: category.Name, FilesScanned: totalFiles + p.FilesScanned, BytesScanned: totalSize + p.Bytes, CurrentPath: p.Path})
 				}
-
 				if msg.Complete != nil {
+					if err := scanner.Deduplicate(msg.Complete.Stats, seen); err != nil {
+						return scanCompleteMsg{Error: err.Error()}
+					}
 					scannedCategories = append(scannedCategories, *msg.Complete.Stats)
 					totalSize += msg.Complete.Stats.Size
 					totalFiles += msg.Complete.Stats.FileCount
-					categoriesScanned++
+
 					break
 				}
 				if msg.Error != nil {
@@ -535,6 +617,9 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 			}
 		}
 
+		if ctx.Err() != nil {
+			return scanCompleteMsg{Error: "Scan cancelled"}
+		}
 		if len(scanFailures) > 0 && len(scannedCategories) == 0 {
 			return scanCompleteMsg{Success: false, Error: "All categories failed: " + formatScanFailures(scanFailures)}
 		}
@@ -543,7 +628,7 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 		cache := &config.SessionCache{
 			ScanResults: &config.Category{
 				Name:  "Total Cleanable",
-				Files: []config.FileInfo{},
+				Files: make([]config.FileInfo, 0, totalFiles),
 			},
 			TotalSize:  totalSize,
 			TotalFiles: totalFiles,
@@ -551,8 +636,9 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 		}
 
 		// Aggregate all files
-		for _, cat := range scannedCategories {
+		for i, cat := range scannedCategories {
 			cache.ScanResults.Files = append(cache.ScanResults.Files, cat.Files...)
+			scannedCategories[i].Files = nil
 		}
 
 		sessionMgr, err := session.NewManager()
@@ -563,6 +649,9 @@ func runScanCmd(cfg *config.Config, scanMode string) tea.Cmd {
 			}
 		}
 
+		if ctx.Err() != nil {
+			return scanCompleteMsg{Error: "Scan cancelled"}
+		}
 		if err := sessionMgr.Save(cache); err != nil {
 			return scanCompleteMsg{
 				Success: false,
@@ -609,6 +698,8 @@ func (m Model) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
 // showResults displays scan results
 func (m Model) showResults() (tea.Model, tea.Cmd) {
 	m.scanMode = "deep"
+	m.resultsViewport.GotoTop()
+	m.cleanError = ""
 	m.scanResults = nil
 	m.categories = nil
 	m.scanError = ""
@@ -633,67 +724,65 @@ func (m *Model) parseScanResults(cache *config.SessionCache, categories []config
 
 	// If we have fresh categories from scan, use those
 	if len(categories) > 0 {
+		offset := 0
 		for _, cat := range categories {
 			if cat.FileCount > 0 {
+				var group []config.FileInfo
+				if cache != nil && cache.ScanResults != nil && cat.FileCount <= len(cache.ScanResults.Files)-offset {
+					group = cache.ScanResults.Files[offset : offset+cat.FileCount]
+					offset += cat.FileCount
+				}
 				m.categories = append(m.categories, CategoryInfo{
 					Name:    cat.Name,
 					Files:   cat.FileCount,
+					Bytes:   cat.Size,
+					Action:  cat.Action,
+					group:   group,
 					Size:    utils.HumanizeBytes(cat.Size),
 					Enabled: true,
 				})
 			}
 		}
 	} else if cache != nil && cache.TotalFiles > 0 {
-		// Otherwise, try to reconstruct from cache
-		// Group files by category name from config
-		categoryMap := make(map[string]*CategoryInfo)
-		sizeByCategory := make(map[string]uint64)
-
-		// Include ALL categories (matching scan behavior)
-		for _, cat := range config.CleanupCategories(m.cfg, "deep", false) {
-			categoryMap[cat.Name] = &CategoryInfo{
-				Name:    cat.Name,
-				Files:   0,
-				Size:    "0 B",
-				Enabled: true,
-			}
+		// A revalidated cache has category provenance, including dynamic rules.
+		rules := config.CleanupCategories(m.cfg, "deep", false)
+		categoryMap := make(map[string]*CategoryInfo, len(rules))
+		for _, cat := range rules {
+			categoryMap[cat.Name] = &CategoryInfo{Name: cat.Name, Action: cat.Action, Enabled: true}
 		}
-
-		// Aggregate cache data
 		if cache.ScanResults != nil {
-			for _, file := range cache.ScanResults.Files {
-				if file.CategoryName != "" {
-					if info, exists := categoryMap[file.CategoryName]; exists {
-						info.Files++
-						sizeByCategory[file.CategoryName] += file.Size
-						continue
-					}
-				}
-
-				// Fallback for old caches written before file-level category provenance.
-				matched := false
-				for _, cat := range m.cfg.Categories {
-					for _, path := range cat.Paths {
-						if paths.MatchesPathOrDescendant(path, file.Path) {
-							if info, exists := categoryMap[cat.Name]; exists {
-								info.Files++
-								sizeByCategory[cat.Name] += file.Size
-								matched = true
-								break
-							}
+			var previous *CategoryInfo
+			for i, file := range cache.ScanResults.Files {
+				info := categoryMap[file.CategoryName]
+				if file.CategoryName == "" {
+					// Legacy paths can be grouped for display only.
+					for _, cat := range rules {
+						if slices.ContainsFunc(cat.Paths, func(path string) bool { return paths.MatchesPathOrDescendant(path, file.Path) }) {
+							info = categoryMap[cat.Name]
+							break
 						}
 					}
-					if matched {
-						break
-					}
 				}
+				if info == nil {
+					previous = nil
+					continue
+				}
+				if info.Files == 0 {
+					info.group = cache.ScanResults.Files[i : i+1]
+				} else if previous == info && info.group != nil {
+					info.group = info.group[:info.Files+1]
+				} else {
+					info.group = nil
+				}
+				previous = info
+				info.Files++
+				info.Bytes += file.Size
 			}
 		}
-
-		// Convert map to slice, only include non-zero categories
-		for _, info := range categoryMap {
+		for _, cat := range rules {
+			info := categoryMap[cat.Name]
 			if info.Files > 0 {
-				info.Size = utils.HumanizeBytes(sizeByCategory[info.Name])
+				info.Size = utils.HumanizeBytes(info.Bytes)
 				m.categories = append(m.categories, *info)
 			}
 		}
@@ -703,6 +792,7 @@ func (m *Model) parseScanResults(cache *config.SessionCache, categories []config
 			m.categories = append(m.categories, CategoryInfo{
 				Name:    "Cleanable Files",
 				Files:   cache.TotalFiles,
+				Bytes:   cache.TotalSize,
 				Size:    utils.HumanizeBytes(cache.TotalSize),
 				Enabled: true,
 			})
@@ -736,6 +826,7 @@ func (m Model) startClean() (tea.Model, tea.Cmd) {
 // showConfirm displays confirmation dialog
 func (m Model) showConfirm() (tea.Model, tea.Cmd) {
 	m.mode = ModeConfirm
+	m.confirmOffset = 0
 	m.menuIndex = 0 // Default to Confirm & Clean (first option)
 	return m, nil
 }
@@ -757,7 +848,8 @@ func (m Model) executeClean() (tea.Model, tea.Cmd) {
 	// Build a filtered category with only files from enabled categories
 	filteredCache := m.buildFilteredCache()
 
-	return m, tea.Batch(runCleanCmd(m.cfg, filteredCache, m.scanMode), tick())
+	ctx := m.beginOperation()
+	return m, tea.Batch(runCleanCmd(ctx, m.cfg, filteredCache, m.scanMode, m.progress), tick(m.progress))
 }
 
 // buildFilteredCache creates a cache with only files from enabled categories
@@ -768,14 +860,16 @@ func (m Model) buildFilteredCache() *config.SessionCache {
 
 	// Get names of enabled categories
 	enabledNames := make(map[string]bool)
+	count := 0
 	for _, cat := range m.categories {
 		if cat.Enabled {
 			enabledNames[cat.Name] = true
+			count += cat.Files
 		}
 	}
 
 	// Filter files based on enabled categories
-	var filteredFiles []config.FileInfo
+	filteredFiles := make([]config.FileInfo, 0, count)
 	for _, file := range m.scanResults.ScanResults.Files {
 		if file.CategoryName != "" {
 			if enabledNames[file.CategoryName] {
@@ -836,13 +930,16 @@ func uiCategoryPathExists(category config.Category) bool {
 }
 
 // runCleanCmd executes cleaning using the cleaner package
-func runCleanCmd(cfg *config.Config, cache *config.SessionCache, mode string) tea.Cmd {
+func runCleanCmd(ctx context.Context, cfg *config.Config, cache *config.SessionCache, mode string, updates tickMsg) tea.Cmd {
 	return func() tea.Msg {
 		release, err := oplock.TryAcquire()
 		if err != nil {
 			return cleanCompleteMsg{Success: false, Error: "Moonbit is busy: " + err.Error() + ". Try again in a moment."}
 		}
 		defer release()
+		if ctx.Err() != nil {
+			return cleanCompleteMsg{Error: "Cleanup cancelled before any changes"}
+		}
 		if cache == nil || cache.ScanResults == nil {
 			return cleanCompleteMsg{
 				Success: false,
@@ -867,89 +964,65 @@ func runCleanCmd(cfg *config.Config, cache *config.SessionCache, mode string) te
 		}
 		// Same gate as the CLI path: the cache is user-writable and this runs as
 		// root, so re-derive the delete list from config before deleting anything.
-		verified, report, err := validation.RevalidateCache(
+		verified, report, err := validation.RevalidateCacheContext(ctx,
 			cache, config.CleanupCategories(current, mode, false), validation.CacheOptions{IgnorePatterns: current.Scan.IgnorePatterns})
-		if err != nil {
-			return cleanCompleteMsg{Success: false, Error: err.Error()}
+		if err != nil && ctx.Err() == nil {
+			return cleanCompleteMsg{Error: err.Error()}
+		}
+		if ctx.Err() != nil {
+			return cleanCompleteMsg{Error: "Cleanup cancelled before any changes"}
 		}
 		skipped := report.TotalDropped()
-		if verified.TotalFiles == 0 {
-			if skipped > 0 {
-				if err := manager.Clear(); err != nil {
-					return cleanCompleteMsg{Error: err.Error()}
-				}
-				return cleanCompleteMsg{
-					Success: true,
-					Warning: formatSkippedCacheWarning(skipped),
-				}
-			}
-			return cleanCompleteMsg{
-				Success: false,
-				Error:   "nothing in the scan cache could be verified against the current config",
-			}
+		if verified.TotalFiles == 0 && skipped == 0 {
+			return cleanCompleteMsg{Error: "No files selected"}
 		}
 
-		ctx := context.Background()
 		c := cleaner.NewCleaner(cfg)
+		c.ScannedAt = verified.ScannedAt
+		c.Skipped = skipped
 		defer func() { _ = c.Close() }() // Ensure audit logger is closed and flushed
 
 		progressCh := make(chan cleaner.CleanMsg, 10)
 		// Errors are delivered over progressCh; the return value is redundant here.
 		go func() { _ = c.CleanCategory(ctx, verified.ScanResults, false, progressCh) }()
 
-		var deletedFiles int
-		var truncatedFiles int
-		var deletedBytes uint64
-		var errors []string
-
-		// Process cleaning messages
+		var result *cleaner.CleanComplete
 		for msg := range progressCh {
+			if p := msg.Progress; p != nil {
+				updates.publish(scanProgressMsg{Phase: "Cleaning", FilesScanned: p.FilesProcessed, Total: p.TotalFiles, BytesScanned: p.BytesFreed})
+			}
 			if msg.Complete != nil {
-				deletedFiles = msg.Complete.FilesDeleted
-				truncatedFiles = msg.Complete.FilesTruncated
-				deletedBytes = msg.Complete.BytesFreed
-				errors = msg.Complete.Errors
-				break
-			}
-
-			if msg.Error != nil {
-				return cleanCompleteMsg{
-					Success: false,
-					Error:   msg.Error.Error(),
-				}
+				result, err = msg.Complete, msg.Error
 			}
 		}
-
-		warning := ""
-		if len(errors) == 0 {
-			if err := manager.Clear(); err != nil {
-				warning = "Failed to clear scan cache: " + err.Error()
-			}
+		if result == nil {
+			return cleanCompleteMsg{Error: "Cleanup stopped without a result"}
 		}
-		if len(errors) > 0 {
+		done := cleanCompleteMsg{FilesDeleted: result.FilesDeleted, FilesTruncated: result.FilesTruncated, BytesFreed: result.BytesFreed, FailedActions: len(result.Errors)}
+		if ctx.Err() != nil {
+			done.Cancelled = true
+			done.Warning = fmt.Sprintf("Cleanup cancelled. %d skipped, %d failed. The scan cache is retained for review.", result.Skipped, done.FailedActions)
+			return done
+		}
+		if err != nil && done.FailedActions == 0 {
+			return cleanCompleteMsg{Error: err.Error()}
+		}
+		done.Success = true
+		var warnings []string
+		if done.FailedActions > 0 {
 			actionLabel := "actions"
-			if len(errors) == 1 {
+			if done.FailedActions == 1 {
 				actionLabel = "action"
 			}
-			warning = fmt.Sprintf("%d cleanup %s failed", len(errors), actionLabel)
+			warnings = append(warnings, fmt.Sprintf("%d cleanup %s failed", done.FailedActions, actionLabel))
+		} else if err := manager.Clear(); err != nil {
+			warnings = append(warnings, "Failed to clear scan cache: "+err.Error())
 		}
 		if skipped > 0 {
-			note := formatSkippedCacheWarning(skipped)
-			if warning == "" {
-				warning = note
-			} else {
-				warning += "; " + note
-			}
+			warnings = append(warnings, formatSkippedCacheWarning(skipped))
 		}
-
-		return cleanCompleteMsg{
-			Success:        true,
-			FilesDeleted:   deletedFiles,
-			FilesTruncated: truncatedFiles,
-			BytesFreed:     deletedBytes,
-			FailedActions:  len(errors),
-			Warning:        warning,
-		}
+		done.Warning = strings.Join(warnings, ". ")
+		return done
 	}
 }
 
@@ -965,7 +1038,7 @@ func formatSkippedCacheWarning(skipped int) string {
 func (m Model) handleCleanComplete(msg cleanCompleteMsg) (tea.Model, tea.Cmd) {
 	m.cleanActive = false
 
-	if msg.Success {
+	if msg.Success || msg.Cancelled {
 		m.mode = ModeComplete
 		m.cleanError = ""
 		m.cleanWarning = msg.Warning
@@ -977,7 +1050,7 @@ func (m Model) handleCleanComplete(msg cleanCompleteMsg) (tea.Model, tea.Cmd) {
 			m.currentPhase = fmt.Sprintf("Partial cleanup: deleted %d files and truncated %d files (%s): %s",
 				msg.FilesDeleted, msg.FilesTruncated, utils.HumanizeBytes(msg.BytesFreed), msg.Warning)
 		} else {
-			m.currentPhase = fmt.Sprintf("Deleted %d files and truncated %d files, freed %s",
+			m.currentPhase = fmt.Sprintf("Deleted %d files and truncated %d files (%s logical)",
 				msg.FilesDeleted, msg.FilesTruncated, utils.HumanizeBytes(msg.BytesFreed))
 		}
 	} else {
@@ -1296,7 +1369,6 @@ func (m Model) renderScanProgress() string {
 // renderResults renders the results summary screen
 func (m Model) renderResults() string {
 	var header strings.Builder
-	var viewportContent strings.Builder
 
 	// Results header
 	header.WriteString(resultsHeaderStyle.Render("SCAN RESULTS"))
@@ -1317,29 +1389,8 @@ func (m Model) renderResults() string {
 	}
 
 	if m.scanResults != nil && len(m.categories) > 0 {
-		// Summary stats
-		summary := fmt.Sprintf("Found %d cleanable files (%s)",
-			m.scanResults.TotalFiles, utils.HumanizeBytes(m.scanResults.TotalSize))
-		viewportContent.WriteString(summaryStyle.Render(summary))
-		viewportContent.WriteString("\n\n")
-
-		// Category breakdown
-		viewportContent.WriteString(categoryHeaderStyle.Render("CATEGORIES"))
-		viewportContent.WriteString("\n")
-
-		for _, cat := range m.categories {
-			line := fmt.Sprintf("📁 %s: %s (%d files)", cat.Name, cat.Size, cat.Files)
-			if cat.Enabled {
-				viewportContent.WriteString(categoryEnabledStyle.Render("  ✓ " + line))
-			} else {
-				viewportContent.WriteString(categoryDisabledStyle.Render("  ○ " + line))
-			}
-			viewportContent.WriteString("\n")
-		}
-
-		// Update viewport with content
-		m.resultsViewport.SetContent(viewportContent.String())
-
+		m.resultsViewport.SetContent(m.resultsContent())
+		m.resultsViewport.SetYOffset(m.resultsViewport.YOffset)
 		footer := nextActionStyle.Render("Press Enter to select categories for cleaning")
 		return header.String() + m.resultsViewport.View() + "\n\n" + footer
 	}
@@ -1347,6 +1398,34 @@ func (m Model) renderResults() string {
 	return header.String() +
 		errorStyle.Render("No scan results available") + "\n\n" +
 		nextActionStyle.Render("Press Esc to return to main menu and run a scan")
+}
+
+func (m Model) resultsContent() string {
+	if m.scanResults == nil {
+		return ""
+	}
+	var viewportContent strings.Builder
+	// Summary stats
+	summary := fmt.Sprintf("Found %d cleanable files (%s)",
+		m.scanResults.TotalFiles, utils.HumanizeBytes(m.scanResults.TotalSize))
+	viewportContent.WriteString(summaryStyle.Render(summary))
+	viewportContent.WriteString("\n\n")
+
+	// Category breakdown
+	viewportContent.WriteString(categoryHeaderStyle.Render("CATEGORIES"))
+	viewportContent.WriteString("\n")
+
+	for _, cat := range m.categories {
+		line := fmt.Sprintf("📁 %s: %s (%d files)", cat.Name, cat.Size, cat.Files)
+		if cat.Enabled {
+			viewportContent.WriteString(categoryEnabledStyle.Render("  ✓ " + line))
+		} else {
+			viewportContent.WriteString(categoryDisabledStyle.Render("  ○ " + line))
+		}
+		viewportContent.WriteString("\n")
+	}
+
+	return strings.TrimSuffix(viewportContent.String(), "\n")
 }
 
 // renderSelect renders the category selection screen (sysc-greet style)
@@ -1371,7 +1450,9 @@ func (m Model) renderSelect() string {
 		scanSummary += "\n\n"
 	}
 	if m.scanWarning != "" {
-		scanSummary += lipgloss.NewStyle().Foreground(Warning).Render(m.scanWarning) + "\n\n"
+		warning := lipgloss.NewStyle().Foreground(Warning).Render(m.scanWarning)
+		m.categoryViewport.Height = max(1, m.categoryViewport.Height-lipgloss.Height(ansi.Wrap(warning, max(1, m.width-10), ""))-1)
+		scanSummary += warning + "\n\n"
 	}
 
 	// Build viewport content with categories using clean checkboxes
@@ -1461,13 +1542,11 @@ func (m Model) renderSelect() string {
 	// Update viewport content and ensure selected item is visible
 	m.categoryViewport.SetContent(viewportContent.String())
 
-	// Auto-scroll to keep selected item visible
-	// Each line is roughly 1 line height, ensure menuIndex line is visible
-	if m.menuIndex*2 < m.categoryViewport.YOffset {
-		m.categoryViewport.YOffset = m.menuIndex * 2
-	} else if m.menuIndex*2 >= m.categoryViewport.YOffset+m.categoryViewport.Height {
-		m.categoryViewport.YOffset = (m.menuIndex * 2) - m.categoryViewport.Height + 2
+	row := m.menuIndex
+	if row >= len(m.categories) {
+		row += 3 // separator and two blank lines
 	}
+	m.categoryViewport.SetYOffset(max(0, row-m.categoryViewport.Height+1))
 
 	// Selection info
 	selectedSize := m.calculateSelectedSize()
@@ -1504,23 +1583,38 @@ func (m Model) handleFilePreviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "home":
 		m.filePreviewOffset = 0
 	case "end":
-		m.filePreviewOffset = math.MaxInt
+		m.filePreviewOffset = m.categories[m.menuIndex].Files
 	}
-	files := m.previewFiles()
-	m.filePreviewOffset = max(0, min(m.filePreviewOffset, len(files)-page))
+	m.filePreviewOffset = max(0, min(m.filePreviewOffset, m.categories[m.menuIndex].Files-page))
 	return m, nil
 }
 
-// previewFiles returns the scanned files of the highlighted category.
+// previewFiles returns one page of scanned files of the highlighted category.
 func (m Model) previewFiles() []config.FileInfo {
 	if m.menuIndex < 0 || m.menuIndex >= len(m.categories) || m.scanResults == nil || m.scanResults.ScanResults == nil {
 		return nil
 	}
-	name := m.categories[m.menuIndex].Name
-	var files []config.FileInfo
-	for _, f := range m.scanResults.ScanResults.Files {
-		if f.CategoryName == name {
-			files = append(files, f)
+	cat := m.categories[m.menuIndex]
+	page := m.previewBodyHeight()
+	skip := min(m.filePreviewOffset, max(0, cat.Files-page))
+	if cat.group != nil {
+		return cat.group[skip:min(skip+page, len(cat.group))]
+	}
+	// ponytail: interleaved caches take a linear scan per page. Index their
+	// rows if a future scanner starts interleaving categories.
+	files := make([]config.FileInfo, 0, page)
+	for i := range m.scanResults.ScanResults.Files {
+		f := &m.scanResults.ScanResults.Files[i]
+		if f.CategoryName != cat.Name {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		files = append(files, *f)
+		if len(files) == page {
+			break
 		}
 	}
 	return files
@@ -1541,8 +1635,8 @@ func (m Model) renderFilePreview() string {
 	cat := m.categories[m.menuIndex]
 	files := m.previewFiles()
 	page := m.previewBodyHeight()
-	start := min(m.filePreviewOffset, max(0, len(files)-page))
-	end := min(start+page, len(files))
+	start := min(m.filePreviewOffset, max(0, cat.Files-page))
+	end := start + len(files)
 
 	var b strings.Builder
 	b.WriteString(lipgloss.NewStyle().Foreground(Secondary).Bold(true).Render(strings.ToUpper(cat.Name)))
@@ -1553,7 +1647,7 @@ func (m Model) renderFilePreview() string {
 		b.WriteString(lipgloss.NewStyle().Foreground(FgMuted).Render("No files in this category"))
 	} else {
 		rows := make([]string, 0, end-start)
-		for _, f := range files[start:end] {
+		for _, f := range files {
 			path := f.Path
 			if ansi.StringWidth(path) > pathW {
 				path = ansi.TruncateLeft(path, ansi.StringWidth(path)-pathW+1, "…")
@@ -1564,7 +1658,7 @@ func (m Model) renderFilePreview() string {
 		b.WriteString(lipgloss.NewStyle().Foreground(FgPrimary).Render(strings.Join(rows, "\n")))
 		b.WriteString("\n\n")
 		b.WriteString(lipgloss.NewStyle().Foreground(FgMuted).Italic(true).Render(
-			fmt.Sprintf("%d–%d of %d", start+1, end, len(files))))
+			fmt.Sprintf("%d–%d of %d", start+1, end, cat.Files)))
 	}
 
 	return lipgloss.NewStyle().
@@ -1597,19 +1691,16 @@ func overlayCenter(bg, fg string, width int) string {
 
 // calculateSelectedSize calculates total size of selected categories
 func (m Model) calculateSelectedSize() string {
-	totalMB := 0
+	var total uint64
 	for _, cat := range m.categories {
 		if cat.Enabled {
-			// Parse size string and convert to MB
-			if sizeStr := strings.TrimSuffix(cat.Size, " MB"); sizeStr != cat.Size {
-				if mb, err := strconv.Atoi(sizeStr); err == nil {
-					totalMB += mb
-				}
-			}
+			total += cat.Bytes
 		}
 	}
-	return fmt.Sprintf("%d MB", totalMB)
+	return utils.HumanizeBytes(total)
 }
+
+func (m Model) confirmPageSize() int { return max(1, m.height-20) }
 
 // renderConfirm renders the confirmation screen (Eldritch themed)
 func (m Model) renderConfirm() string {
@@ -1637,27 +1728,25 @@ func (m Model) renderConfirm() string {
 		Render(fmt.Sprintf("This will delete %d %s and truncate %d %s:", deleted, deletedLabel, truncated, truncatedLabel)))
 	content.WriteString("\n\n")
 
+	page := m.confirmPageSize()
+	shown := 0
 	for _, cat := range m.categories {
-		if cat.Enabled {
-			item := lipgloss.NewStyle().
-				Foreground(FgSecondary).
-				Render(fmt.Sprintf("  • %s (%s)", cat.Name, cat.Size))
-			content.WriteString(item)
-			content.WriteString("\n")
+		if !cat.Enabled {
+			continue
 		}
+		if shown >= m.confirmOffset+page {
+			break
+		}
+		if shown >= m.confirmOffset {
+			line := fmt.Sprintf("  • %s (%s)", cat.Name, cat.Size)
+			content.WriteString(lipgloss.NewStyle().Foreground(FgSecondary).Render(ansi.Truncate(line, max(1, m.width-10), "…")) + "\n")
+		}
+		shown++
 	}
-
-	content.WriteString("\n")
-	content.WriteString(lipgloss.NewStyle().
-		Foreground(Danger).
-		Bold(true).
-		Render("⚠ This action CANNOT be undone!"))
-	content.WriteString("\n\n")
-
-	// Simple menu-style buttons
-	content.WriteString(lipgloss.NewStyle().
-		Foreground(FgSecondary).
-		Render("Select an option:"))
+	if m.selectedCount > page {
+		fmt.Fprintf(&content, "%d–%d of %d categories · PgUp/PgDn to review\n", m.confirmOffset+1, shown, m.selectedCount)
+	}
+	content.WriteString(lipgloss.NewStyle().Foreground(Danger).Bold(true).Render("⚠ This action CANNOT be undone!"))
 	content.WriteString("\n\n")
 
 	// Confirm & Clean button (first option, index 0)
@@ -1696,42 +1785,14 @@ func fileCountLabel(count int) string {
 }
 
 func (m Model) selectedCleanActionCounts() (deleted, truncated int) {
-	if m.cfg == nil || m.scanResults == nil {
-		return 0, 0
-	}
-	cache := m.buildFilteredCache()
-	if cache == nil || cache.ScanResults == nil {
-		return 0, 0
-	}
-	actions := make(map[string]config.CleanAction, len(m.cfg.Categories))
-	for _, category := range m.cfg.Categories {
-		actions[category.Name] = category.Action
-	}
-	for _, file := range cache.ScanResults.Files {
-		action := file.CategoryAction
-		if action == config.ActionDelete {
-			if file.CategoryName != "" {
-				action = actions[file.CategoryName]
-			} else {
-				for _, category := range m.cfg.Categories {
-					matched := false
-					for _, path := range category.Paths {
-						if paths.MatchesPathOrDescendant(path, file.Path) {
-							action = category.Action
-							matched = true
-							break
-						}
-					}
-					if matched {
-						break
-					}
-				}
-			}
+	for _, cat := range m.categories {
+		if !cat.Enabled {
+			continue
 		}
-		if action == config.ActionTruncate {
-			truncated++
+		if cat.Action == config.ActionTruncate {
+			truncated += cat.Files
 		} else {
-			deleted++
+			deleted += cat.Files
 		}
 	}
 	return deleted, truncated
@@ -1754,51 +1815,6 @@ func (m Model) renderClean() string {
 	content.WriteString(phaseStyle.Render(phaseText))
 	content.WriteString("\n\n")
 
-	// Progress indicator (animated for cleaning with gradient)
-	if m.cleanActive {
-		// Animated progress bar moving back and forth with gradient
-		elapsed := time.Since(m.cleanStarted).Seconds()
-		barWidth := 50
-
-		// Oscillate position between 0 and barWidth
-		animProgress := 0.5 + 0.4*math.Sin(elapsed*2.0)
-		filledWidth := int(animProgress * float64(barWidth))
-		if filledWidth < 0 {
-			filledWidth = 0
-		}
-		if filledWidth > barWidth {
-			filledWidth = barWidth
-		}
-
-		// Create animated bar with gradient from Danger (red) to Warning (orange)
-		var bar strings.Builder
-		for i := 0; i < barWidth; i++ {
-			if i < filledWidth {
-				// Calculate gradient position across filled portion
-				gradientPos := float64(i) / float64(barWidth)
-				color := interpolateColor(Danger, Warning, gradientPos)
-				coloredChar := lipgloss.NewStyle().
-					Foreground(color).
-					Render("█")
-				bar.WriteString(coloredChar)
-			} else {
-				bar.WriteString(lipgloss.NewStyle().
-					Foreground(lipgloss.Color("#323449")).
-					Render("░"))
-			}
-		}
-
-		content.WriteString(lipgloss.NewStyle().
-			Align(lipgloss.Center).
-			Render(bar.String()))
-		content.WriteString("\n")
-		content.WriteString(lipgloss.NewStyle().
-			Foreground(Danger).
-			Bold(true).
-			Align(lipgloss.Center).
-			Render("Cleaning..."))
-	}
-
 	return content.String()
 }
 
@@ -1817,6 +1833,10 @@ func (m Model) renderComplete() string {
 		Bold(true).
 		Render("CLEANING COMPLETE!")
 
+	if m.cleanWarning != "" {
+		successMarker = lipgloss.NewStyle().Foreground(Warning).Render("[WARN]")
+		header = "CLEANUP INCOMPLETE"
+	}
 	content.WriteString(fmt.Sprintf("%s %s", successMarker, header))
 	content.WriteString("\n\n")
 
@@ -1831,7 +1851,7 @@ func (m Model) renderComplete() string {
 	content.WriteString("\n")
 	content.WriteString(lipgloss.NewStyle().
 		Foreground(FgPrimary).
-		Render(fmt.Sprintf("Space Freed:    %s", utils.HumanizeBytes(m.cleanBytesFreed))))
+		Render(fmt.Sprintf("Logical size:   %s", utils.HumanizeBytes(m.cleanBytesFreed))))
 	content.WriteString("\n\n")
 
 	// Warning if there were errors
@@ -1839,7 +1859,9 @@ func (m Model) renderComplete() string {
 		warnMarker := lipgloss.NewStyle().
 			Foreground(Warning).
 			Render("[WARN]")
-		if m.cleanActionFailures > 0 {
+		if strings.HasPrefix(m.cleanWarning, "Cleanup cancelled") || strings.HasPrefix(m.cleanWarning, "Failed to clear") {
+			content.WriteString(m.cleanWarning)
+		} else if m.cleanActionFailures > 0 {
 			content.WriteString(fmt.Sprintf("%s Some cleanup actions failed. The scan cache is retained for retry: %s", warnMarker, m.cleanWarning))
 		} else {
 			content.WriteString(fmt.Sprintf("%s Some cached files no longer verify against the current config and were skipped. Scan again to refresh: %s", warnMarker, m.cleanWarning))
@@ -1862,11 +1884,11 @@ func (m Model) getFooterText() string {
 	case ModeWelcome:
 		return "↑/↓ Navigate  |  Enter Select  |  Q Quit"
 	case ModeScanProgress, ModeClean:
-		return "Scanning system... please wait"
+		return "Esc / Ctrl+C Cancel"
 	case ModeConfirm:
 		return "↑/↓ Navigate  |  Enter Select  |  Esc Cancel"
 	case ModeResults:
-		return "Enter Continue  |  Esc Back  |  Q Quit"
+		return "PgUp/PgDn Scroll  |  Enter Continue  |  Esc Back  |  Q Quit"
 	case ModeSelect:
 		if m.filePreviewOpen {
 			return "↑/↓ PgUp/PgDn Scroll files  |  Esc/Shift+X Close"
@@ -1920,7 +1942,7 @@ func parseHexColor(hex string) (uint8, uint8, uint8) {
 
 // Message types for async operations
 type scanProgressMsg struct {
-	Progress     float64
+	Total        int
 	Phase        string
 	FilesScanned int
 	BytesScanned uint64
@@ -1953,6 +1975,7 @@ func partialScanWarning(failures []string) string {
 }
 
 type cleanCompleteMsg struct {
+	Cancelled      bool
 	Success        bool
 	Error          string
 	Warning        string
@@ -1962,8 +1985,6 @@ type cleanCompleteMsg struct {
 	BytesFreed     uint64
 	FailedActions  int
 }
-
-type tickMsg time.Time
 
 // Style definitions based on sysc-greet patterns
 var (

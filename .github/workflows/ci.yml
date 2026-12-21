@@ -1,9 +1,9 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
     paths-ignore:
@@ -14,7 +14,7 @@ on:
 # Supersede in-flight runs for the same branch or PR: a new push cancels the
 # previous run instead of queueing another full build behind it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

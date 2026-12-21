@@ -186,78 +186,49 @@ func (s *Scanner) Scan(progressCh chan<- ScanProgress) (*ScanResult, error) {
 	}
 
 	hashMap := make(map[string][]FileInfo)
-	hashCount := 0
-
-	// Use goroutines for parallel hashing
-	type hashJob struct {
-		files []FileInfo
-		size  int64
+	// Distribute individual files so equal-size collections use all workers.
+	jobs := make(chan FileInfo, 100)
+	type result struct {
+		file FileInfo
+		err  error
 	}
-	type hashResult struct {
-		groups map[string][]FileInfo
-		errors []string
-	}
-
-	jobs := make(chan hashJob, 100)
-	results := make(chan hashResult, 100)
+	results := make(chan result, 100)
 	var wg sync.WaitGroup
-
-	// Start worker goroutines for parallel hashing
-	numWorkers := DefaultHashWorkers
-	for i := 0; i < numWorkers; i++ {
+	for range DefaultHashWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			localResult := hashResult{groups: make(map[string][]FileInfo)}
-
-			for job := range jobs {
-				if len(job.files) < 2 {
-					continue // No duplicates possible
-				}
-
-				for _, file := range job.files {
-					hash, err := hashFile(file.Path)
-					if err != nil {
-						localResult.errors = append(localResult.errors, fmt.Sprintf("%s: %v", file.Path, err))
-						continue // Skip files we can't hash
-					}
-
-					file.Hash = hash
-					localResult.groups[hash] = append(localResult.groups[hash], file)
-				}
+			buffer := make([]byte, 32<<10)
+			for file := range jobs {
+				hash, err := hashFile(file.Path, buffer)
+				file.Hash = hash
+				results <- result{file, err}
 			}
-
-			results <- localResult
 		}()
 	}
-
-	// Send jobs
 	go func() {
-		for size, files := range sizeMap {
-			if len(files) < 2 {
-				continue // No duplicates possible
+		for _, files := range sizeMap {
+			if len(files) > 1 {
+				for _, file := range files {
+					jobs <- file
+				}
 			}
-			jobs <- hashJob{files: files, size: size}
 		}
 		close(jobs)
-	}()
-
-	// Wait for all workers and close results
-	go func() {
 		wg.Wait()
 		close(results)
 	}()
-
-	// Merge results
-	for localResult := range results {
-		for hash, files := range localResult.groups {
-			hashMap[hash] = append(hashMap[hash], files...)
+	hashed := 0
+	for res := range results {
+		file := res.file
+		if res.err != nil {
+			scanErrors = append(scanErrors, fmt.Sprintf("%s: %v", file.Path, res.err))
+			continue
 		}
-		scanErrors = append(scanErrors, localResult.errors...)
-		hashCount++
-		progressCh <- ScanProgress{
-			FilesScanned: filesScanned,
-			Phase:        fmt.Sprintf("Computing hashes... (%d groups)", hashCount),
+		hashMap[file.Hash] = append(hashMap[file.Hash], file)
+		hashed++
+		if hashed%ProgressUpdateInterval == 0 {
+			progressCh <- ScanProgress{FilesScanned: filesScanned, Phase: fmt.Sprintf("Computing hashes... (%d files)", hashed)}
 		}
 	}
 
@@ -275,6 +246,9 @@ func (s *Scanner) Scan(progressCh chan<- ScanProgress) (*ScanResult, error) {
 
 		// Sort files by modification time (oldest first)
 		sort.Slice(files, func(i, j int) bool {
+			if files[i].ModTime == files[j].ModTime {
+				return files[i].Path < files[j].Path
+			}
 			return files[i].ModTime < files[j].ModTime
 		})
 
@@ -316,19 +290,20 @@ func pathDepth(root, path string) int {
 }
 
 // hashFile computes SHA256 hash of a file
-func hashFile(path string) (string, error) {
+func hashFile(path string, buffer []byte) (string, error) {
 	file, err := paths.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 
-	return hashOpenFile(file)
+	return hashOpenFile(file, buffer)
 }
 
-func hashOpenFile(file io.Reader) (string, error) {
+func hashOpenFile(file io.Reader, buffer []byte) (string, error) {
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	// Hide os.File.WriteTo so CopyBuffer reuses the worker buffer.
+	if _, err := io.CopyBuffer(hash, struct{ io.Reader }{file}, buffer); err != nil {
 		return "", err
 	}
 
@@ -362,7 +337,7 @@ func verifyCopy(expected FileInfo) error {
 	if err := matchesScannedIdentity(info, expected); err != nil {
 		return err
 	}
-	hash, err := hashOpenFile(file)
+	hash, err := hashOpenFile(file, nil)
 	if err != nil {
 		return err
 	}

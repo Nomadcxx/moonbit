@@ -626,3 +626,53 @@ func TestDefaultIgnorePatternsMatchPathComponents(t *testing.T) {
 		assert.False(t, found[path], "should skip %s", path)
 	}
 }
+
+type countingFS struct {
+	OsFileSystem
+	walks int
+}
+
+func (fs *countingFS) Walk(root string, fn filepath.WalkFunc) error {
+	fs.walks++
+	return fs.OsFileSystem.Walk(root, fn)
+}
+
+func TestCoveredRootsAndEmptyFiles(t *testing.T) {
+	dir := t.TempDir()
+	child := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(child, 0700))
+	for i := range 200 {
+		require.NoError(t, os.WriteFile(filepath.Join(child, fmt.Sprint(i)), nil, 0600))
+	}
+	fs := &countingFS{}
+	ch := make(chan ScanMsg, 8)
+	go NewScannerWithFs(&config.Config{}, fs).ScanCategory(t.Context(), &config.Category{Paths: []string{dir + "/*", child, dir, dir}}, ch)
+	var updates, files int
+	for msg := range ch {
+		require.NoError(t, msg.Error)
+		if msg.Progress != nil {
+			updates++
+		}
+		if msg.Complete != nil {
+			files = msg.Complete.Stats.FileCount
+		}
+	}
+	require.Equal(t, 1, fs.walks)
+	require.Equal(t, 200, files)
+	require.Equal(t, 2, updates)
+}
+
+func TestCurrentDirectoryDoesNotCoverSibling(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("work", 0700))
+	require.NoError(t, os.Mkdir("sibling", 0700))
+	require.NoError(t, os.WriteFile("sibling/file", nil, 0600))
+	t.Chdir("work")
+	ch := make(chan ScanMsg, 1)
+	NewScanner(&config.Config{}).ScanCategory(t.Context(), &config.Category{Paths: []string{".", "../sibling"}}, ch)
+	msg := <-ch
+	require.NoError(t, msg.Error)
+	require.NotNil(t, msg.Complete)
+	require.Len(t, msg.Complete.Stats.Files, 1)
+	require.Equal(t, "../sibling/file", msg.Complete.Stats.Files[0].Path)
+}

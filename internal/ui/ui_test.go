@@ -206,20 +206,20 @@ func TestCleanConfirmationSeparatesDeleteAndTruncateActions(t *testing.T) {
 		{Name: "Package Cache", Paths: []string{"/cache"}, Action: config.ActionDelete},
 		{Name: "Active Logs", Paths: []string{"/logs"}, Action: config.ActionTruncate},
 	}}
-	model.categories = []CategoryInfo{
-		{Name: "Package Cache", Enabled: true},
-		{Name: "Active Logs", Enabled: true},
-	}
 	model.scanResults = &config.SessionCache{ScanResults: &config.Category{Files: []config.FileInfo{
 		{Path: "/cache/pkg", CategoryName: "Package Cache"},
 		{Path: "/logs/active.log", CategoryName: "Active Logs", CategoryAction: config.ActionTruncate},
 	}}}
 
+	model.scanResults.TotalFiles = 2
+	model.parseScanResults(model.scanResults, nil)
 	assert.Contains(t, model.renderConfirm(), "delete 1 file and truncate 1 file")
 	model.scanResults.ScanResults.Files = []config.FileInfo{
 		{Path: "/cache/legacy-package.cache"},
 		{Path: "/logs/legacy-active.log"},
 	}
+	model.scanResults.TotalFiles = 2
+	model.parseScanResults(model.scanResults, nil)
 	assert.Contains(t, model.renderConfirm(), "delete 1 file and truncate 1 file")
 }
 
@@ -308,7 +308,7 @@ func TestRunCleanCmdClearsCacheWhenAllFilesAreStale(t *testing.T) {
 	require.NoError(t, config.Save(cfg, configPath))
 	cfg, err = config.Load("")
 	require.NoError(t, err)
-	msg := runCleanCmd(cfg, cache, "deep")().(cleanCompleteMsg)
+	msg := runCleanCmd(t.Context(), cfg, cache, "deep", nil)().(cleanCompleteMsg)
 	require.Truef(t, msg.Success, "clean command failed: %s", msg.Error)
 	assert.Zero(t, msg.FailedActions)
 	assert.Equal(t, "1 cached file skipped (no longer verify against config)", msg.Warning)
@@ -350,7 +350,7 @@ func TestRunCleanCmdReportsTruncationSeparately(t *testing.T) {
 	require.NoError(t, config.Save(cfg, configPath))
 	cfg, err = config.Load("")
 	require.NoError(t, err)
-	msg := runCleanCmd(cfg, cache, "deep")().(cleanCompleteMsg)
+	msg := runCleanCmd(t.Context(), cfg, cache, "deep", nil)().(cleanCompleteMsg)
 
 	require.Truef(t, msg.Success, "clean command failed: %s", msg.Error)
 	assert.Zero(t, msg.FilesDeleted)
@@ -640,16 +640,9 @@ func TestUICategoryPathExistsMatchesGlobPaths(t *testing.T) {
 
 func TestCalculateSelectedSize(t *testing.T) {
 	model := NewModel()
-	model.categories = []CategoryInfo{
-		{Name: "Cat1", Enabled: true, Size: "100 MB"},
-		{Name: "Cat2", Enabled: false, Size: "200 MB"},
-		{Name: "Cat3", Enabled: true, Size: "150 MB"},
-	}
-
-	// Note: calculateSelectedSize tries to parse MB values
-	// This is a simplified test
-	size := model.calculateSelectedSize()
-	assert.NotEmpty(t, size)
+	model.parseScanResults(nil, []config.Category{{Name: "A", FileCount: 1, Size: 1 << 20}, {Name: "B", FileCount: 1, Size: 1 << 30}, {Name: "C", FileCount: 1, Size: 512 << 10}})
+	model.categories[1].Enabled = false
+	assert.Equal(t, "1.5 MB", model.calculateSelectedSize())
 }
 
 func TestHumanizeBytesUI(t *testing.T) {
@@ -699,21 +692,6 @@ func TestScanCompleteMsg(t *testing.T) {
 	assert.Equal(t, "test error", errMsg.Error)
 }
 
-func TestScanProgressMsg(t *testing.T) {
-	msg := scanProgressMsg{
-		Progress:     0.5,
-		Phase:        "Scanning...",
-		FilesScanned: 100,
-		BytesScanned: 1024000,
-		CurrentPath:  "/tmp/test",
-	}
-
-	assert.Equal(t, 0.5, msg.Progress)
-	assert.Equal(t, "Scanning...", msg.Phase)
-	assert.Equal(t, 100, msg.FilesScanned)
-	assert.Equal(t, uint64(1024000), msg.BytesScanned)
-}
-
 func TestLoadSessionCache(t *testing.T) {
 	model := NewModel()
 
@@ -752,48 +730,35 @@ func TestSaveSessionCacheCreatesDirectory(t *testing.T) {
 	}
 }
 
-func TestTickMsg(t *testing.T) {
-	// Test that tick message can be created
-	now := time.Now()
-	msg := tickMsg(now)
-
-	assert.Equal(t, time.Time(msg), now)
-}
-
-func TestUpdateWithTick(t *testing.T) {
-	model := NewModel()
-	model.scanActive = true
-	model.scanStarted = time.Now()
-
-	// Simulate progress state
-	model.filesScanned = 50
-	model.bytesScanned = 512000
-	model.currentFile = "/tmp/test.txt"
-	model.totalFilesGuess = 100
-
-	// Send tick message
-	msg := tickMsg(time.Now())
-	newModel, cmd := model.Update(msg)
-
-	assert.NotNil(t, newModel)
-	assert.NotNil(t, cmd) // Should return another tick while scanning
-
-	// Check progress was updated
-	m := newModel.(Model)
-	assert.Equal(t, 0.5, m.scanProgress)
-	assert.Contains(t, m.currentPhase, "test.txt")
-}
-
-func TestUpdateWithTickInactive(t *testing.T) {
-	model := NewModel()
-	model.scanActive = false
-
-	// Send tick message when not scanning
-	msg := tickMsg(time.Now())
-	newModel, cmd := model.Update(msg)
-
-	assert.NotNil(t, newModel)
-	assert.Nil(t, cmd) // Should not return another tick when inactive
+func TestCancelWaitsForWorkerAndIgnoresLateTick(t *testing.T) {
+	t.Setenv("MOONBIT_HOME", t.TempDir())
+	m := NewModel()
+	started, cmd := m.startScan()
+	m = started.(Model)
+	first := m.progress
+	first.publish(scanProgressMsg{Phase: "Cache", FilesScanned: 100})
+	first.publish(scanProgressMsg{Phase: "Cache", FilesScanned: 200})
+	state, next := m.Update(first)
+	m = state.(Model)
+	require.NotNil(t, next)
+	require.Equal(t, 200, m.filesScanned)
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	require.Equal(t, ModeScanProgress, m.mode)
+	require.Contains(t, m.currentPhase, "Cancelling")
+	result := cmd().(tea.BatchMsg)[0]()
+	state, _ = m.Update(result)
+	m = state.(Model)
+	require.False(t, m.scanActive)
+	require.Contains(t, m.scanError, "cancelled")
+	manager, err := session.NewManager()
+	require.NoError(t, err)
+	require.False(t, manager.Exists())
+	started, _ = m.startScan()
+	m = started.(Model)
+	defer m.cancel()
+	state, next = m.Update(first)
+	require.Nil(t, next)
+	require.Zero(t, state.(Model).filesScanned)
 }
 
 func filePreviewModel(fontFiles int) Model {
@@ -855,6 +820,22 @@ func TestFilePreviewListsHighlightedCategoryOnly(t *testing.T) {
 	assert.Equal(t, "/var/cache/pacman/pkg/x.pkg.tar.zst", files[0].Path)
 }
 
+func TestFilePreviewInterleavedCache(t *testing.T) {
+	m := filePreviewModel(20)
+	m.cfg = &config.Config{Categories: []config.Category{{Name: "Font Cache"}, {Name: "Pacman Cache"}}}
+	files := m.scanResults.ScanResults.Files
+	files[0], files[10] = files[10], files[0]
+	m.scanResults.TotalFiles = len(files)
+	m.parseScanResults(m.scanResults, nil)
+	m = pressKey(pressKey(m, shiftX), tea.KeyMsg{Type: tea.KeyEnd})
+	page := m.previewFiles()
+	require.Len(t, page, m.previewBodyHeight())
+	for _, file := range page {
+		require.Equal(t, "Font Cache", file.CategoryName)
+	}
+	require.Equal(t, files[20], page[len(page)-1])
+}
+
 func TestFilePreviewScrollClamps(t *testing.T) {
 	m := pressKey(filePreviewModel(100), shiftX)
 	page := m.previewBodyHeight()
@@ -909,7 +890,7 @@ func TestUICleanupRequiresSameConfigAndScan(t *testing.T) {
 	require.NoError(t, config.Save(cfg, cf))
 	model := NewModel()
 	require.NoError(t, model.configError)
-	msg := runScanCmd(model.cfg, "quick")().(scanCompleteMsg)
+	msg := runScanCmd(t.Context(), model.cfg, "quick", nil)().(scanCompleteMsg)
 	require.True(t, msg.Success, msg.Error)
 	require.Equal(t, 1, msg.TotalFiles)
 	manager, err := session.NewManager()
@@ -919,15 +900,100 @@ func TestUICleanupRequiresSameConfigAndScan(t *testing.T) {
 	require.NoError(t, manager.Save(&later))
 	updated, _ := model.handleScanComplete(msg)
 	require.Same(t, msg.Cache, updated.(Model).scanResults)
-	result := runCleanCmd(model.cfg, msg.Cache, "quick")().(cleanCompleteMsg)
+	result := runCleanCmd(t.Context(), model.cfg, msg.Cache, "quick", nil)().(cleanCompleteMsg)
 	require.Contains(t, result.Error, "replaced")
 	require.NoError(t, manager.Save(msg.Cache))
 	cfg.Categories[0].Action = config.ActionTruncate
 	require.NoError(t, config.Save(cfg, cf))
-	result = runCleanCmd(model.cfg, msg.Cache, "quick")().(cleanCompleteMsg)
+	result = runCleanCmd(t.Context(), model.cfg, msg.Cache, "quick", nil)().(cleanCompleteMsg)
 	require.Contains(t, result.Error, "Configuration changed")
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, "safe", string(data))
 	require.True(t, manager.Exists())
+}
+
+func TestSmallTerminalSelectionAndResults(t *testing.T) {
+	m := filePreviewModel(100)
+	for i := 0; i < 20; i++ {
+		m.categories = append(m.categories, CategoryInfo{Name: "Category " + strconv.Itoa(i), Enabled: true})
+	}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(Model)
+	m.updateSelectedCount()
+	m.scanResults.TotalFiles = 101
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyPgDown})
+	require.Positive(t, m.menuIndex)
+	require.LessOrEqual(t, len(strings.Split(m.View(), "\n")), 24)
+	for m.menuIndex < m.maxMenuIndex() {
+		m = pressKey(m, tea.KeyMsg{Type: tea.KeyDown})
+		require.Contains(t, ansi.Strip(m.View()), "> ")
+	}
+	require.Contains(t, ansi.Strip(m.View()), "> ← Back")
+	m = pressKey(pressKey(m, tea.KeyMsg{Type: tea.KeyUp}), tea.KeyMsg{Type: tea.KeyEnter})
+	require.Equal(t, ModeConfirm, m.mode)
+	require.LessOrEqual(t, len(strings.Split(m.View(), "\n")), 24)
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyEnd})
+	require.Contains(t, m.View(), "Category 19")
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	require.Equal(t, ModeSelect, m.mode)
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyHome})
+	require.Zero(t, m.menuIndex)
+	m = pressKey(pressKey(m, tea.KeyMsg{Type: tea.KeyEnd}), tea.KeyMsg{Type: tea.KeyEnter})
+	require.Equal(t, ModeResults, m.mode)
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyEnd})
+	require.Contains(t, m.View(), "Category 19")
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyPgUp})
+	require.NotContains(t, m.View(), "Category 19")
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeyHome})
+	require.Contains(t, m.View(), "Font Cache")
+}
+
+func TestTUIReviewCancelAndApply(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("MOONBIT_HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", root+"/config")
+	t.Setenv("XDG_CACHE_HOME", root+"/cache")
+	t.Setenv("XDG_DATA_HOME", root+"/data")
+	cfg := config.DefaultConfig()
+	cfg.Categories = nil
+	for _, name := range []string{"keep", "remove"} {
+		path := filepath.Join(root, name)
+		require.NoError(t, os.WriteFile(path, []byte("data"), 0600))
+		cfg.Categories = append(cfg.Categories, config.Category{Name: name, Paths: []string{path}, Selected: true})
+	}
+	conf, err := paths.ConfigFile()
+	require.NoError(t, err)
+	require.NoError(t, config.Save(cfg, conf))
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	state, cmd := NewModel().Update(enter)
+	scan := state.(Model)
+	msg := cmd().(tea.BatchMsg)[0]()
+	state, _ = scan.Update(scan.progress)
+	require.NotEmpty(t, state.(Model).currentPhase)
+	state, _ = state.(Model).Update(msg)
+	m := state.(Model)
+	require.Equal(t, ModeSelect, m.mode)
+	m = pressKey(m, tea.KeyMsg{Type: tea.KeySpace})
+	m = pressKey(pressKey(m, tea.KeyMsg{Type: tea.KeyEnd}), tea.KeyMsg{Type: tea.KeyUp})
+	m = pressKey(m, enter)
+	require.Contains(t, m.View(), "delete 1 file")
+	state, cmd = m.Update(enter)
+	cancelling := pressKey(state.(Model), tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.Equal(t, ModeClean, cancelling.mode)
+	state, _ = cancelling.Update(cmd().(tea.BatchMsg)[0]())
+	require.Contains(t, state.(Model).cleanError, "cancelled")
+	require.FileExists(t, filepath.Join(root, "remove"))
+	state, cmd = m.Update(enter)
+	running := state.(Model)
+	done := cmd().(tea.BatchMsg)[0]()
+	state, _ = running.Update(running.progress)
+	require.Contains(t, state.(Model).currentPhase, "Processed")
+	state, _ = state.(Model).Update(done)
+	require.Equal(t, ModeComplete, state.(Model).mode)
+	require.Equal(t, 1, state.(Model).cleanFilesDeleted)
+	require.NoFileExists(t, filepath.Join(root, "remove"))
+	data, err := os.ReadFile(filepath.Join(root, "keep"))
+	require.NoError(t, err)
+	require.Equal(t, "data", string(data))
 }

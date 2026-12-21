@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -128,6 +129,27 @@ func (s *Scanner) isIgnored(path string) bool {
 	return s.filter != nil && s.filter.MatchString(filepath.ToSlash(path))
 }
 
+// Deduplicate keeps the first matching category in scan order. Conflicting
+// actions must be resolved before a scan can be offered for confirmation.
+func Deduplicate(stats *config.Category, seen map[string]*config.Category) error {
+	files := stats.Files[:0]
+	for i := range stats.Files {
+		file := &stats.Files[i]
+		if prior := seen[file.Path]; prior != nil {
+			if prior.ConflictsWith(stats) {
+				return fmt.Errorf("conflicting cleanup rules for %q and %q", prior.Name, stats.Name)
+			}
+			stats.Size -= file.Size
+			continue
+		}
+		seen[file.Path] = stats
+		files = append(files, *file)
+	}
+	stats.Files = files
+	stats.FileCount = len(files)
+	return nil
+}
+
 // ScanCategory scans a specific category
 func (s *Scanner) ScanCategory(ctx context.Context, category *config.Category, progressCh chan<- ScanMsg) {
 	defer close(progressCh)
@@ -142,9 +164,46 @@ func (s *Scanner) ScanCategory(ctx context.Context, category *config.Category, p
 	rules := compileCategoryRules(&stats)
 	seenPaths := make(map[string]struct{})
 
-	// Process each path in the category
-	for _, pathPattern := range category.Paths {
-		if err := s.scanPath(ctx, pathPattern, &stats, progressCh, rules, seenPaths); err != nil {
+	// Expand first so a parent covers its children regardless of input order.
+	// Compare absolute paths so "." never covers "../sibling". Walk the
+	// original spelling because filters can match relative paths.
+	roots := make(map[string]string)
+	var ordered []string
+	for _, pattern := range category.Paths {
+		if err := ctx.Err(); err != nil {
+			progressCh <- ScanMsg{Error: err}
+			return
+		}
+		matches, err := expandPathPattern(pattern)
+		if err != nil {
+			progressCh <- ScanMsg{Error: err}
+			return
+		}
+		for _, root := range matches {
+			key, err := filepath.Abs(root)
+			if err != nil {
+				progressCh <- ScanMsg{Error: err}
+				return
+			}
+			if _, exists := roots[key]; !exists {
+				roots[key] = filepath.Clean(root)
+				ordered = append(ordered, key)
+			}
+		}
+	}
+	for _, root := range ordered {
+		if err := ctx.Err(); err != nil {
+			progressCh <- ScanMsg{Error: err}
+			return
+		}
+		parent := filepath.Dir(root)
+		for parent != filepath.Dir(parent) && roots[parent] == "" {
+			parent = filepath.Dir(parent)
+		}
+		if parent != root && roots[parent] != "" {
+			continue
+		}
+		if err := s.walkDirectoryWithRules(ctx, roots[root], &stats, progressCh, rules, seenPaths); err != nil && !os.IsPermission(err) {
 			progressCh <- ScanMsg{Error: err}
 			return
 		}
@@ -160,27 +219,6 @@ func (s *Scanner) ScanCategory(ctx context.Context, category *config.Category, p
 			Duration: duration,
 		},
 	}
-}
-
-// ScanPath scans a specific path with pattern support
-func (s *Scanner) scanPath(ctx context.Context, pathPattern string, stats *config.Category, progressCh chan<- ScanMsg, rules categoryRules, seenPaths map[string]struct{}) error {
-	// Expand path patterns (supports wildcards like /home/*/.cache)
-	paths, err := expandPathPattern(pathPattern)
-	if err != nil {
-		return err
-	}
-
-	for _, path := range paths {
-		if err := s.walkDirectoryWithRules(ctx, path, stats, progressCh, rules, seenPaths); err != nil {
-			if os.IsPermission(err) {
-				// Skip permission errors silently for cleaner UX
-				continue
-			}
-			return err
-		}
-	}
-
-	return nil
 }
 
 func (s *Scanner) walkDirectoryWithRules(ctx context.Context, rootPath string, stats *config.Category, progressCh chan<- ScanMsg, rules categoryRules, seenPaths map[string]struct{}) error {
@@ -252,11 +290,10 @@ func (s *Scanner) walkDirectoryWithRules(ctx context.Context, rootPath string, s
 
 		// Process file based on category filters
 		if s.shouldIncludeFileWithRules(path, info, stats, rules) {
+			before, bytes := stats.FileCount, stats.Size
 			addFileToStats(stats, path, info, seenPaths)
-
-			// Send progress update periodically (every 100 files or every 10MB)
-			shouldUpdate := stats.FileCount%100 == 0 || stats.Size%10485760 == 0 // 10MB chunks
-			if shouldUpdate && stats.FileCount > 0 {
+			const step = 10 << 20
+			if stats.FileCount != before && (stats.FileCount%100 == 0 || stats.Size/step > bytes/step) {
 				progressCh <- ScanMsg{
 					Progress: &ScanProgress{
 						Path:         path,

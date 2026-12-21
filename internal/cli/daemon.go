@@ -107,16 +107,11 @@ func (ds *DaemonState) incrementCleanCount() {
 	ds.CleanCount++
 }
 
-func (ds *DaemonState) addFilesCleaned(n int64) {
+func (ds *DaemonState) addCleaned(files, bytes int64) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
-	ds.FilesCleaned += n
-}
-
-func (ds *DaemonState) addSpaceFreed(n int64) {
-	ds.mu.Lock()
-	defer ds.mu.Unlock()
-	ds.SpaceFreed += n
+	ds.FilesCleaned += files
+	ds.SpaceFreed += bytes
 }
 
 func (ds *DaemonState) auditLogger() *audit.Logger {
@@ -337,7 +332,7 @@ Examples:
 				stats := daemonState.stats()
 				uptime := time.Since(stats.StartTime).Round(time.Second)
 				fmt.Fprintf(daemonOut,
-					"%s Daemon statistics — uptime: %s, scans: %d, cleans: %d, files cleaned: %d, space freed: %s\n",
+					"%s Daemon statistics — uptime: %s, scans: %d, cleans: %d, files cleaned: %d, logical size: %s\n",
 					S.Bold("📊"),
 					uptime,
 					stats.ScanCount,
@@ -350,7 +345,7 @@ Examples:
 					logger.Log(audit.LogEntry{
 						Operation: "daemon_stop",
 						Args:      []string{sig.String()},
-						Result:    fmt.Sprintf("scans=%d cleans=%d", stats.ScanCount, stats.CleanCount),
+						Result:    fmt.Sprintf("scans=%d cleans=%d files=%d logical_bytes=%d", stats.ScanCount, stats.CleanCount, stats.FilesCleaned, stats.SpaceFreed),
 					})
 					logger.Close()
 				}
@@ -517,7 +512,6 @@ func performClean() {
 				Timestamp: now,
 				Operation: "scheduled_clean",
 				Result:    "failed",
-				Error:     err,
 			})
 		}
 		return

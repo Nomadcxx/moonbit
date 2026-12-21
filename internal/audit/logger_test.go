@@ -238,7 +238,7 @@ func TestLogger_LogCleanOperation(t *testing.T) {
 	require.NoError(t, err)
 	defer logger.Close()
 
-	err = logger.LogCleanOperation(10, 1024000, nil)
+	err = logger.LogCleanOperation(time.Now(), CleanCounts{Deleted: 10, LogicalBytes: 1024000}, nil, 0, "success")
 	assert.NoError(t, err)
 }
 

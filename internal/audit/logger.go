@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,12 +122,24 @@ func (l *Logger) LogDockerOperation(operation string, args []string, result stri
 	})
 }
 
-func (l *Logger) LogCleanOperation(filesDeleted int, bytesFreed uint64, err error) error {
-	result := fmt.Sprintf("deleted=%d bytes=%d", filesDeleted, bytesFreed)
+type CleanCounts struct {
+	Deleted      int    `json:"deleted"`
+	Truncated    int    `json:"truncated"`
+	Failed       int    `json:"failed"`
+	LogicalBytes uint64 `json:"logical_bytes"`
+}
+
+// Only counts and category names belong in the log. Raw errors can include
+// every path in a scan.
+func (l *Logger) LogCleanOperation(scannedAt time.Time, totals CleanCounts, categories map[string]*CleanCounts, skipped int, outcome string) error {
+	details, err := json.Marshal(categories)
+	if err != nil {
+		return err
+	}
 	return l.Log(LogEntry{
 		Operation: "clean",
-		Result:    result,
-		Error:     err,
+		Result: fmt.Sprintf("%s scanned_at=%s deleted=%d truncated=%d failed=%d skipped=%d logical_bytes=%d categories=%s",
+			outcome, scannedAt.Format(time.RFC3339Nano), totals.Deleted, totals.Truncated, totals.Failed, skipped, totals.LogicalBytes, details),
 	})
 }
 

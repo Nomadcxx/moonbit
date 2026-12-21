@@ -70,7 +70,6 @@ contents:
     file_info:
       mode: 0755
 
-# The binary is built with CGO_ENABLED=0, so there are no shared-library
-# dependencies to declare per distro -- only systemd, for the units.
 depends:
   - systemd
+  - sudo

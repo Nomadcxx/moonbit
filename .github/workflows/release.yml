@@ -19,6 +19,9 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   package:
     name: Package (${{ matrix.distro }})
     runs-on: ubuntu-latest
@@ -46,14 +49,19 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            curl ca-certificates git make golang-go
+            curl ca-certificates git make diffutils procps
 
       - name: Install toolchain (dnf)
         if: matrix.pkgmgr == 'dnf'
-        run: dnf install -y -q curl git make golang
+        run: dnf install -y -q curl git make diffutils procps-ng
 
       - name: Checkout
         uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Get version
         id: get_version
@@ -62,7 +70,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION=${GITHUB_REF#refs/tags/v}
           else
-            VERSION=0.0.0-dev
+            VERSION=0.0.1-dev
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
@@ -91,7 +99,7 @@ jobs:
           mkdir -p dist/systemd
           cp systemd/*.service systemd/*.timer dist/systemd/
           sed -i 's|/usr/local/bin/moonbit|/usr/bin/moonbit|g' dist/systemd/*
-          # Same rewrite for the launcher: pkexec does not search /usr/local/bin.
+          # The launcher must use the same packaged binary.
           cp packaging/moonbit.desktop dist/moonbit.desktop
           sed -i 's|/usr/local/bin/moonbit|/usr/bin/moonbit|g' dist/moonbit.desktop
 
@@ -111,21 +119,50 @@ jobs:
           else
             PKGFILE="moonbit-${VERSION}-1.${{ matrix.distro }}.x86_64.rpm"
           fi
+          VERSION=0.0.0 nfpm package --config nfpm.yaml --packager ${{ matrix.packager }} --target "/tmp/previous.${{ matrix.packager }}"
           nfpm package --config nfpm.yaml --packager ${{ matrix.packager }} --target "$PKGFILE"
           echo "PKGFILE=$PKGFILE" >> "$GITHUB_ENV"
 
-      - name: Verify package installs
+      - name: Verify install, upgrade, reinstall and removal
+        shell: bash
         run: |
-          if [ "${{ matrix.pkgmgr }}" = "apt" ]; then
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          if [ "${{ matrix.pkgmgr }}" = apt ]; then
+            apt-get install -y /tmp/previous.deb
             apt-get install -y "./$PKGFILE"
+            apt-get install -y --reinstall "./$PKGFILE"
           else
-            dnf install -y "./$PKGFILE"
+            dnf install -y /tmp/previous.rpm
+            dnf upgrade -y "./$PKGFILE"
+            dnf reinstall -y "./$PKGFILE"
           fi
+          command -v sudo
           /usr/bin/moonbit --version
-          # The units must point at the packaged binary, not /usr/local/bin.
-          grep -q 'ExecStart=/usr/bin/moonbit' /usr/lib/systemd/system/moonbit-scan.service
-          grep -q 'Exec=/usr/bin/moonbit --launcher' /usr/share/applications/moonbit.desktop
-          test -f /usr/share/icons/hicolor/scalable/apps/moonbit.svg
+          units=/usr/lib/systemd/system
+          for file in dist/systemd/*; do
+            cmp "$file" "$units/$(basename "$file")"
+          done
+          for service in "$units"/moonbit-{scan,clean,daemon}.service; do
+            grep -Fx 'ProtectSystem=full' "$service"
+          done
+          grep -Fx 'ExecStart=/usr/bin/moonbit scan --mode quick --no-prompt' "$units/moonbit-scan.service"
+          grep -Fx 'ExecStart=/usr/bin/moonbit clean --force --mode quick --rescan' "$units/moonbit-clean.service"
+          grep -q '^ExecStart=/usr/bin/moonbit daemon ' "$units/moonbit-daemon.service"
+          systemd-analyze verify "$units"/moonbit-{scan,clean}.{service,timer} "$units/moonbit-daemon.service"
+          desktop=/usr/share/applications/moonbit.desktop
+          icon=/usr/share/icons/hicolor/scalable/apps/moonbit.svg
+          grep -Fx 'Exec=/usr/bin/moonbit --launcher' "$desktop"
+          grep -Fx 'Icon=moonbit' "$desktop"
+          cmp packaging/moonbit.svg "$icon"
+          if [ "${{ matrix.pkgmgr }}" = apt ]; then
+            apt-get remove -y moonbit
+          else
+            dnf remove -y moonbit
+          fi
+          for file in /usr/bin/moonbit "$desktop" "$icon" "$units"/moonbit-{scan,clean}.{service,timer} "$units/moonbit-daemon.service"; do
+            test ! -e "$file"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
@@ -164,8 +201,8 @@ jobs:
           path: dist/moonbit-*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package, binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, package, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,6 +1,7 @@
 package validation
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -267,6 +268,16 @@ func (v *RestorePathValidator) ValidatePath(path, categoryName string) error {
 			break
 		}
 	}
+	// A glob can name the file itself. Once deleted, Glob no longer
+	// returns it. Only an exact match of the original pattern qualifies.
+	if !allowed {
+		for _, pattern := range rc.cat.Paths {
+			if match, _ := filepath.Match(pattern, cleanPath); match {
+				allowed = true
+				break
+			}
+		}
+	}
 	if !allowed {
 		return fmt.Errorf("restore path %q is outside category %q", path, categoryName)
 	}
@@ -292,6 +303,11 @@ func (v *RestorePathValidator) ValidatePath(path, categoryName string) error {
 // list, never adds or rewrites paths. The worst outcome of a bug here is
 // cleaning less than expected.
 func RevalidateCache(cache *config.SessionCache, categories []config.Category, opts CacheOptions) (*config.SessionCache, *Report, error) {
+	return RevalidateCacheContext(context.Background(), cache, categories, opts)
+}
+
+// RevalidateCacheContext allows cancellation during long filesystem checks.
+func RevalidateCacheContext(ctx context.Context, cache *config.SessionCache, categories []config.Category, opts CacheOptions) (*config.SessionCache, *Report, error) {
 	if cache == nil || cache.ScanResults == nil {
 		return nil, nil, fmt.Errorf("no scan results to validate")
 	}
@@ -317,11 +333,14 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 
 	files := cache.ScanResults.Files
 	accepted := make([]config.FileInfo, 0, len(files))
-	seenPaths := make(map[string]struct{}, len(files))
+	seenPaths := make(map[string]*config.Category, len(files))
 	var totalSize uint64
 	aggregateRisk := config.Low
 
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		// Provenance is required. A cache without it cannot be checked against
 		// config at all, so refuse the whole thing rather than quietly deleting
 		// nothing or, worse, trusting it.
@@ -398,7 +417,10 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 			continue
 		}
 		pathKey = filepath.Clean(pathKey)
-		if _, duplicate := seenPaths[pathKey]; duplicate {
+		if prior, duplicate := seenPaths[pathKey]; duplicate {
+			if prior.ConflictsWith(rc.cat) {
+				return nil, nil, fmt.Errorf("conflicting cleanup rules for %q and %q", prior.Name, rc.cat.Name)
+			}
 			report.drop(DropDuplicate, file.Path)
 			continue
 		}
@@ -415,7 +437,7 @@ func RevalidateCache(cache *config.SessionCache, categories []config.Category, o
 		verified.CategoryShred = rc.cat.ShredEnabled
 		verified.CategoryAction = rc.cat.Action
 
-		seenPaths[pathKey] = struct{}{}
+		seenPaths[pathKey] = rc.cat
 		if rc.cat.Risk > aggregateRisk {
 			aggregateRisk = rc.cat.Risk
 		}

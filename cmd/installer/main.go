@@ -87,6 +87,9 @@ type taskCompleteMsg struct {
 }
 
 const sourceBinaryPath = "/usr/local/bin/moonbit"
+const unitDir = "/etc/systemd/system"
+const desktopFile = "/usr/local/share/applications/moonbit.desktop"
+const iconFile = "/usr/local/share/icons/hicolor/scalable/apps/moonbit.svg"
 
 func newModel() model {
 	s := spinner.New()
@@ -153,10 +156,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// Uninstall tasks
 					m.tasks = []installTask{
 						{name: "Check privileges", description: "Checking root access", execute: checkPrivileges, status: statusPending},
-						{name: "Disable service", description: "Disabling systemd timers", execute: disableService, status: statusPending},
+						{name: "Remove systemd", description: "Disabling and removing source units", execute: removeSystemd, status: statusPending},
 						{name: "Remove binary", description: "Removing moonbit binary", execute: removeBinary, status: statusPending},
 						{name: "Remove launcher", description: "Removing app menu entry", execute: removeDesktopEntry, optional: true, status: statusPending},
-						{name: "Remove systemd", description: "Removing systemd files", execute: removeSystemd, optional: true, status: statusPending},
 					}
 					// Skip schedule selection for uninstall
 					m.step = stepInstalling
@@ -410,7 +412,7 @@ func (m model) renderComplete() string {
 Removed:
   /usr/local/bin/moonbit
   /etc/systemd/system/moonbit-*.{service,timer}
-  /usr/share/applications/moonbit.desktop and its icon
+  /usr/local/share/applications/moonbit.desktop and its icon
 
 Kept (may hold the only copy of deleted files, or your config):
   /var/log/moonbit           audit log
@@ -517,6 +519,7 @@ func checkDependencies(m *model) error {
 		{"go", "go"},
 		{"make", "make (Arch: base-devel, Debian: build-essential)"},
 		{"systemctl", "systemd"},
+		{"sudo", "sudo"},
 	} {
 		if _, err := exec.LookPath(dep.bin); err != nil {
 			missing = append(missing, dep.report)
@@ -527,7 +530,8 @@ func checkDependencies(m *model) error {
 		return fmt.Errorf("missing: %s", strings.Join(missing, ", "))
 	}
 
-	return nil
+	_, err := sourceUnits(unitDir, true)
+	return err
 }
 
 func buildBinary(m *model) error {
@@ -565,16 +569,11 @@ func installBinary(m *model) error {
 	return nil
 }
 
-// installDesktopEntry puts moonbit in the application launcher.
-//
-// The entry runs `pkexec /usr/local/bin/moonbit` with Terminal=true: polkit
-// shows a graphical password prompt, then the TUI opens in a terminal already
-// elevated. The path must be absolute because pkexec sanitises PATH to
-// /usr/sbin:/usr/bin:/sbin:/bin, which does not include /usr/local/bin.
+// The launcher opens a terminal and runs sudo there.
 func installDesktopEntry(m *model) error {
 	for _, f := range []struct{ src, dst string }{
-		{"packaging/moonbit.desktop", "/usr/share/applications/moonbit.desktop"},
-		{"packaging/moonbit.svg", "/usr/share/icons/hicolor/scalable/apps/moonbit.svg"},
+		{"packaging/moonbit.desktop", desktopFile},
+		{"packaging/moonbit.svg", iconFile},
 	} {
 		if _, err := os.Stat(f.src); err != nil {
 			return fmt.Errorf("%s not found (run installer from moonbit project root)", f.src)
@@ -589,8 +588,8 @@ func installDesktopEntry(m *model) error {
 
 	// Refresh the caches so the entry appears without a re-login. Both are
 	// best-effort; a missing tool is not a failed install.
-	_ = exec.Command("update-desktop-database", "/usr/share/applications").Run()
-	_ = exec.Command("gtk-update-icon-cache", "-qtf", "/usr/share/icons/hicolor").Run()
+	_ = exec.Command("update-desktop-database", filepath.Dir(desktopFile)).Run()
+	_ = exec.Command("gtk-update-icon-cache", "-qtf", "/usr/local/share/icons/hicolor").Run()
 
 	return nil
 }
@@ -628,7 +627,7 @@ func installSystemd(m *model) error {
 
 	// Copy files to /etc/systemd/system/
 	for _, file := range files {
-		target := "/etc/systemd/system/" + strings.TrimPrefix(file, "systemd/")
+		target := filepath.Join(unitDir, filepath.Base(file))
 		cmd := exec.Command("install", "-m", "644", file, target)
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to install %s: %v", file, err)
@@ -661,19 +660,42 @@ func configureSchedule(m *model) error {
 
 // Uninstall functions
 
-func disableService(m *model) error {
-	timers := []string{"moonbit-scan.timer", "moonbit-clean.timer"}
-
-	for _, timer := range timers {
-		cmd := exec.Command("systemctl", "disable", "--now", timer)
-		_ = cmd.Run() // Ignore errors, timer might not exist
+// Arch packages also use the /etc directory. A timer belongs to
+// the source install only when its matching service runs the local binary.
+func sourceUnits(dir string, installing bool) ([]string, error) {
+	var owned []string
+	for _, file := range systemdUnitFiles() {
+		name := filepath.Base(file)
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		service := strings.TrimSuffix(path, ".timer")
+		if service != path {
+			service += ".service"
+		}
+		var data []byte
+		if serviceInfo, err := os.Lstat(service); err == nil && serviceInfo.Mode().IsRegular() {
+			data, err = os.ReadFile(service)
+			if err != nil {
+				return nil, err
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || !strings.Contains(string(data), "\nExecStart="+sourceBinaryPath+" ") {
+			if installing {
+				return nil, fmt.Errorf("refusing to replace unmanaged unit %s", path)
+			}
+			continue
+		}
+		owned = append(owned, name)
 	}
-
-	// Also disable daemon if it exists
-	cmd := exec.Command("systemctl", "disable", "--now", "moonbit-daemon.service")
-	_ = cmd.Run() // Ignore errors
-
-	return nil
+	return owned, nil
 }
 
 func removeBinary(m *model) error {
@@ -691,36 +713,44 @@ func removeBinaryPath(path string) error {
 
 func removeDesktopEntry(m *model) error {
 	for _, f := range []string{
-		"/usr/share/applications/moonbit.desktop",
-		"/usr/share/icons/hicolor/scalable/apps/moonbit.svg",
+		desktopFile,
+		iconFile,
 	} {
 		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to remove %s: %v", f, err)
 		}
 	}
-	_ = exec.Command("update-desktop-database", "/usr/share/applications").Run()
-	_ = exec.Command("gtk-update-icon-cache", "-qtf", "/usr/share/icons/hicolor").Run()
+	_ = exec.Command("update-desktop-database", filepath.Dir(desktopFile)).Run()
+	_ = exec.Command("gtk-update-icon-cache", "-qtf", "/usr/local/share/icons/hicolor").Run()
 	return nil
 }
 
 func removeSystemd(m *model) error {
-	files := []string{
-		"/etc/systemd/system/moonbit-scan.service",
-		"/etc/systemd/system/moonbit-scan.timer",
-		"/etc/systemd/system/moonbit-clean.service",
-		"/etc/systemd/system/moonbit-clean.timer",
-		"/etc/systemd/system/moonbit-daemon.service",
+	return removeSourceUnits(unitDir)
+}
+
+func removeSourceUnits(dir string) error {
+	owned, err := sourceUnits(dir, false)
+	if err != nil || len(owned) == 0 {
+		return err
 	}
-
-	for _, file := range files {
-		_ = os.Remove(file) // Ignore errors
+	var scheduled []string
+	for _, name := range owned {
+		if name == units.Daemon || strings.HasSuffix(name, ".timer") {
+			scheduled = append(scheduled, name)
+		}
 	}
-
-	// Reload systemd
-	cmd := exec.Command("systemctl", "daemon-reload")
-	_ = cmd.Run() // Ignore errors
-
-	return nil
+	if len(scheduled) > 0 {
+		if err := units.Apply("disable", scheduled...); err != nil {
+			return err
+		}
+	}
+	for _, name := range owned {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return exec.Command("systemctl", "daemon-reload").Run()
 }
 
 func main() {

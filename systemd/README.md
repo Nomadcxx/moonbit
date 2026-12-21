@@ -13,6 +13,14 @@ System units run as root with `HOME=/root`. The service config lives at `/var/li
 
 The weekly timer runs `moonbit clean --force --mode quick --rescan`. MoonBit holds one lock through scanning and deletion. If another operation holds the lock, the service fails without cleaning a previous scan. After upgrading, install the updated service file and run `sudo systemctl daemon-reload`.
 
+To check the service rules in a root shell, use the same environment as the units. This preview refreshes the service scan cache. The units also use `PrivateTmp=yes`, so their temporary directories differ from those of a shell.
+
+```bash
+env -u SUDO_USER -u PKEXEC_UID -u MOONBIT_HOME HOME=/root \
+  XDG_CONFIG_HOME=/var/lib/moonbit/config XDG_CACHE_HOME=/var/cache \
+  XDG_DATA_HOME=/var/lib moonbit clean --rescan --mode quick
+```
+
 Use the TUI or `moonbit scan` to review and clean your own caches.
 
 ## Installation

@@ -1,4 +1,4 @@
-.PHONY: all build test clean install uninstall run dev help install-systemd uninstall-systemd install-daemon uninstall-daemon installer
+.PHONY: all build build-all test clean install uninstall run dev help install-systemd uninstall-systemd install-daemon uninstall-daemon installer
 
 BINARY_NAME=moonbit
 INSTALLER_NAME=moonbit-installer
@@ -130,14 +130,12 @@ vendor:
 	@echo "Vendoring dependencies..."
 	go mod vendor
 
-# Build for multiple platforms
+# Build for Linux amd64 and arm64
 build-all:
-	@echo "Building for multiple platforms..."
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY_NAME)-linux-amd64 cmd/main.go
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o $(BINARY_NAME)-linux-arm64 cmd/main.go
-	GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY_NAME)-darwin-amd64 cmd/main.go
-	GOOS=darwin GOARCH=arm64 go build $(LDFLAGS) -o $(BINARY_NAME)-darwin-arm64 cmd/main.go
-	@echo "Multi-platform build complete"
+	@echo "Building for Linux amd64 and arm64..."
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINARY_NAME)-linux-amd64 cmd/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o $(BINARY_NAME)-linux-arm64 cmd/main.go
+	@echo "Linux builds complete"
 
 # Build the installer
 installer:
@@ -172,5 +170,5 @@ help:
 	@echo "  lint           Run golangci-lint"
 	@echo "  tidy           Tidy go.mod dependencies"
 	@echo "  vendor         Vendor dependencies"
-	@echo "  build-all      Build for multiple platforms"
+	@echo "  build-all      Build for Linux amd64 and arm64"
 	@echo "  help           Show this help message"

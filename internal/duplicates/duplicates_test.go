@@ -1,10 +1,12 @@
 package duplicates
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Nomadcxx/moonbit/internal/paths"
 )
@@ -15,7 +17,7 @@ func scannedFile(t *testing.T, path string) FileInfo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := hashFile(path)
+	hash, err := hashFile(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +163,7 @@ func TestHashFile(t *testing.T) {
 		t.Fatalf("Failed to create test file: %v", err)
 	}
 
-	hash1, err := hashFile(testFile)
+	hash1, err := hashFile(testFile, nil)
 	if err != nil {
 		t.Fatalf("Failed to hash file: %v", err)
 	}
@@ -171,7 +173,7 @@ func TestHashFile(t *testing.T) {
 	}
 
 	// Hash same file again, should get same hash
-	hash2, err := hashFile(testFile)
+	hash2, err := hashFile(testFile, nil)
 	if err != nil {
 		t.Fatalf("Failed to hash file second time: %v", err)
 	}
@@ -186,7 +188,7 @@ func TestHashFile(t *testing.T) {
 		t.Fatalf("Failed to create test file 2: %v", err)
 	}
 
-	hash3, err := hashFile(testFile2)
+	hash3, err := hashFile(testFile2, nil)
 	if err != nil {
 		t.Fatalf("Failed to hash file 2: %v", err)
 	}
@@ -535,4 +537,34 @@ func TestDuplicateSurvivor(t *testing.T) {
 			t.Fatalf("%s %v", data, err)
 		}
 	}
+}
+
+func TestParallelHashingTiesAndProgress(t *testing.T) {
+	dir := t.TempDir()
+	stamp := time.Now()
+	for i := range 102 {
+		path := filepath.Join(dir, fmt.Sprintf("%03d", i))
+		if err := os.WriteFile(path, make([]byte, 1+i%2), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	progress := make(chan ScanProgress, 10)
+	result, err := NewScanner(ScanOptions{Paths: []string{dir}, MinSize: 1}).Scan(progress)
+	if err != nil || result.TotalDupes != 100 || len(result.Groups) != 2 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	for _, g := range result.Groups {
+		if first := filepath.Base(g.Files[0].Path); first != fmt.Sprintf("%03d", g.Size-1) {
+			t.Fatalf("unexpected survivor %s", first)
+		}
+	}
+	for msg := range progress {
+		if strings.Contains(msg.Phase, "100 files") {
+			return
+		}
+	}
+	t.Fatal("no file progress for hashing")
 }

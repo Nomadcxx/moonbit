@@ -18,7 +18,7 @@ fi
 
 # Check dependencies
 echo "Checking dependencies..."
-for tool in go git make; do
+for tool in go git make sudo systemctl; do
     if ! command -v "$tool" &> /dev/null; then
         echo "Error: $tool is not installed."
         case "$tool" in

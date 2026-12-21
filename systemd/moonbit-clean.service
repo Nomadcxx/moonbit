@@ -26,8 +26,6 @@ SyslogIdentifier=moonbit-clean
 # Security hardening
 PrivateTmp=yes
 NoNewPrivileges=yes
-# Match `sudo moonbit`: every category the TUI cleans lives under /var or a
-# user's home, so only /usr, /boot and /etc stay read-only.
 ProtectSystem=full
 
 [Install]

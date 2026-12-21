@@ -217,3 +217,34 @@ func TestFirstRunRulesSurviveReload(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, next)
 }
+
+func TestQuickModeExcludesActiveWorkOnUpgrade(t *testing.T) {
+	cfg := DefaultConfig()
+	t.Setenv("MOONBIT_HOME", t.TempDir())
+	legacy := []Category{}
+	for _, cat := range cfg.Categories {
+		switch cat.Name {
+		case "System Temp", "Plex Transcode", "Jellyfin Transcode":
+			require.False(t, cat.Selected)
+			require.Equal(t, Medium, cat.Risk)
+			cat.Selected = true
+			cat.Risk = Low
+			legacy = append(legacy, cat)
+		}
+	}
+	require.Len(t, legacy, 3)
+	cfg.Categories = legacy
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, Save(cfg, path))
+	loaded, err := LoadReadOnly(path)
+	require.NoError(t, err)
+	require.Empty(t, CleanupCategories(loaded, "quick", false))
+	for _, cat := range loaded.Categories[:3] {
+		require.Equal(t, Medium, cat.Risk)
+		require.False(t, cat.Selected)
+	}
+
+	legacy[0].Paths = []string{t.TempDir()}
+	cfg.Normalize()
+	require.Equal(t, legacy[:1], CleanupCategories(cfg, "quick", false))
+}

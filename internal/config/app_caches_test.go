@@ -29,7 +29,8 @@ func TestAppCacheCategoriesIncludeConservativeTargets(t *testing.T) {
 	assert.Contains(t, paths, home+"/.cache/lutris")
 	assert.Contains(t, paths, home+"/.local/share/lutris/logs")
 	assert.Contains(t, paths, home+"/.var/app/com.usebottles.bottles/cache")
-	assert.Contains(t, paths, home+"/.var/app/*/cache/tmp")
+	assert.Contains(t, categoryPaths(categories), home+"/.var/app/*/cache")
+	assert.NotContains(t, paths, home+"/.var/app/*/cache/tmp")
 	assert.Contains(t, paths, home+"/.cache/pnpm")
 	assert.Contains(t, paths, home+"/.cache/deno")
 }
