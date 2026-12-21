@@ -233,28 +233,29 @@ func TestOldCLIVersionsKeepsActiveAndNewest(t *testing.T) {
 	put(".cache/copilot/pkg/linux-x64/install.lock", 0, false)
 	assert.ElementsMatch(t, []string{oldest, copilotOld}, oldCLIVersions(home))
 
-	sleepBin, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep binary")
-	}
-	start := func(name string, args ...string) {
-		cmd := exec.Command(name, args...)
-		if err := cmd.Start(); err != nil {
-			t.Skipf("cannot start %s: %v", name, err)
-		}
-		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	shell, err := exec.LookPath("sh")
+	require.NoError(t, err)
+	start := func(executable, script string) {
+		// Keep argv[0] stable for multicall binaries. Only /proc/pid/exe
+		// identifies the copied release. Block on stdin until cleanup.
+		cmd := exec.Command("sh", "-c", "read line", "sh", script)
+		cmd.Path = executable
+		stdin, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
 	}
 	gone := func(p string) func() bool {
 		return func() bool { return !slices.Contains(oldCLIVersions(home), p) }
 	}
 
 	// A session still executing an old binary release keeps it.
-	bin, err := os.ReadFile(sleepBin)
-	assert.NoError(t, err)
+	bin, err := os.ReadFile(shell)
+	require.NoError(t, err)
 	assert.NoError(t, os.WriteFile(oldest, bin, 0o755))
 	assert.NoError(t, os.Chtimes(oldest, now.Add(-3*time.Hour), now.Add(-3*time.Hour)))
 	require.Contains(t, oldCLIVersions(home), oldest)
-	start(oldest, "30")
+	start(oldest, "")
 	assert.Eventually(t, gone(oldest), 2*time.Second, 20*time.Millisecond)
 
 	// A JS release runs under node: only an argument points into it.
@@ -262,7 +263,7 @@ func TestOldCLIVersionsKeepsActiveAndNewest(t *testing.T) {
 	assert.NoError(t, os.WriteFile(script, nil, 0o644))
 	assert.NoError(t, os.Chtimes(copilotOld, now.Add(-2*time.Hour), now.Add(-2*time.Hour)))
 	require.Contains(t, oldCLIVersions(home), copilotOld)
-	start("sh", "-c", "sleep 30; :", "sh", script)
+	start(shell, script)
 	assert.Eventually(t, gone(copilotOld), 2*time.Second, 20*time.Millisecond)
 }
 

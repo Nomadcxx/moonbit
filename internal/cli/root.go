@@ -775,7 +775,11 @@ func cleanSession(dryRun bool, reviewed *config.SessionCache, rules *config.Conf
 		return err
 	}
 	c := cleaner.NewCleaner(cfg)
-	defer c.Close()
+	defer func() {
+		if err := c.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to close cleanup audit log: %v\n", err)
+		}
+	}()
 	c.BackupEnabled = cleanBackup
 	c.ScannedAt = cache.ScannedAt
 	c.Skipped = before - cache.TotalFiles
